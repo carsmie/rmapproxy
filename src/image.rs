@@ -464,7 +464,9 @@ const SPOT_MAX: usize = 32;
 pub fn quantize_mediancut_spot_alpha(img: &Rgba, colors: u32) -> (Vec<[u8; 3]>, Vec<u8>) {
     use rustc_hash::FxHashMap as HashMap; // order-independent: sums, max, fully tie-broken sort
     let rgb = rgb_of(img);
-    let (pal, idx) = crate::quantize::mediancut(&rgb, colors - 1);
+    // Hash + sorted lists once for both passes (half the quantize time each, before).
+    let prep = crate::quantize::Prepared::new(&rgb);
+    let (pal, idx) = prep.mediancut(&rgb, colors - 1);
     let opaque = |i: usize| img.px[i * 4 + 3] > 128;
     // Exact-colour histogram of opaque pixels, with median cut's entry for that colour.
     let mut hist: HashMap<[u8; 3], (u32, u8)> = HashMap::default();
@@ -503,7 +505,7 @@ pub fn quantize_mediancut_spot_alpha(img: &Rgba, colors: u32) -> (Vec<[u8; 3]>, 
         }
     }
     // Rerun with the slots left; a pixel moves to a spot only if it is closer than its entry.
-    let (mut pal, mut idx) = crate::quantize::mediancut(&rgb, colors - 1 - spots.len() as u32);
+    let (mut pal, mut idx) = prep.mediancut(&rgb, colors - 1 - spots.len() as u32);
     let base = pal.len();
     pal.extend_from_slice(&spots);
     let mut memo: HashMap<([u8; 3], u8), u8> = HashMap::default();
@@ -552,6 +554,45 @@ fn apply_alpha(img: &Rgba, mut pal: Vec<[u8; 3]>, mut idx: Vec<u8>) -> (Vec<[u8;
 
 #[cfg(test)]
 mod tests {
+
+    /// Quantizer speed on real 512² renders + exact-output check against a stored reference.
+    /// `RMAPPROXY_QBENCH=dir [RMAPPROXY_QBENCH_WRITE=1] cargo test --release quantize_bench -- --ignored --nocapture`
+    /// (WRITE stores `<input>.ref` = palette + indices of the current implementation).
+    #[test]
+    #[ignore]
+    fn quantize_bench() {
+        let Ok(dir) = std::env::var("RMAPPROXY_QBENCH") else { return };
+        let write = std::env::var("RMAPPROXY_QBENCH_WRITE").is_ok();
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|x| x == "png")).collect();
+        files.sort();
+        let (mut total, mut n) = (std::time::Duration::ZERO, 0u32);
+        for f in files {
+            let (img, _) = decode_png(&std::fs::read(&f).unwrap()).unwrap();
+            let mut out = (vec![], vec![]);
+            let reps = 5;
+            let t = std::time::Instant::now();
+            for _ in 0..reps {
+                out = quantize_mediancut_spot_alpha(&img, 256);
+            }
+            let dt = t.elapsed() / reps;
+            total += dt;
+            n += 1;
+            let bytes: Vec<u8> = out.0.iter().flatten().copied().chain([0xff; 3]).chain(out.1.iter().copied()).collect();
+            let rf = f.with_extension("ref");
+            let verdict = if write {
+                std::fs::write(&rf, &bytes).unwrap();
+                "reference written"
+            } else if std::fs::read(&rf).map(|r| r == bytes).unwrap_or(false) {
+                "IDENTICAL to reference"
+            } else {
+                "DIFFERS from reference"
+            };
+            println!("{:28} {:7.1} ms  {}", f.file_name().unwrap().to_string_lossy(), dt.as_secs_f64() * 1e3, verdict);
+            assert!(write || verdict.starts_with("IDENT"), "{f:?}: output changed");
+        }
+        println!("mean {:.1} ms per 512² tile", total.as_secs_f64() * 1e3 / n as f64);
+
+    }
 
     /// `encode_png_lossless` decodes to exactly its input, in the expected PNG form: palette for
     /// ≤256 RGBA values (any alpha, RGB under alpha 0 kept), RGB when opaque, RGBA otherwise.

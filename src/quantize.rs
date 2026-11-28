@@ -47,6 +47,7 @@ fn find_prime(mut start: u32, dir: i32) -> u32 {
     start
 }
 
+#[derive(Clone)]
 struct Node {
     next: Option<u32>,
     key: Px,
@@ -54,6 +55,7 @@ struct Node {
 }
 
 /// QuantHash with `pixel_hash` / `pixel_cmp` (keys equal when their scaled hashes are).
+#[derive(Clone)]
 struct PixelHash {
     table: Vec<Option<u32>>,
     nodes: Vec<Node>,
@@ -217,6 +219,7 @@ fn create_pixel_hash(pixels: &[Px]) -> PixelHash {
 
 const NIL: u32 = u32::MAX;
 
+#[derive(Clone)]
 struct PixelList {
     next: [u32; 3],
     prev: [u32; 3],
@@ -225,12 +228,40 @@ struct PixelList {
     count: u32,
 }
 
+#[derive(Clone)]
 struct Lists {
     n: Vec<PixelList>,
 }
 
 impl Lists {
-    /// `mergesort_pixels(head, i)`: descending by channel i; ties take from the second half.
+    /// `mergesort_pixels(head, i)` as an array sort. That mergesort takes from the second half on
+    /// ties, so equal channel values end up in reverse list order at every level: the same order
+    /// as a stable descending sort of the reversed list (no recursion over a linked list; ~10×).
+    fn sort_desc(&mut self, head: u32, i: usize) -> u32 {
+        let mut order: Vec<u32> = Vec::with_capacity(self.n.len());
+        let mut c = head;
+        while c != NIL {
+            order.push(c);
+            c = self.n[c as usize].next[i];
+        }
+        order.reverse();
+        order.sort_by(|&a, &b| self.n[b as usize].p[i].cmp(&self.n[a as usize].p[i]));
+        let mut prev = NIL;
+        for &c in &order {
+            self.n[c as usize].prev[i] = prev;
+            if prev != NIL {
+                self.n[prev as usize].next[i] = c;
+            }
+            prev = c;
+        }
+        if prev != NIL {
+            self.n[prev as usize].next[i] = NIL;
+        }
+        order.first().copied().unwrap_or(NIL)
+    }
+
+    /// The recursive original, kept as the reference for `sort_desc` (tests).
+    #[cfg(test)]
     fn mergesort(&mut self, head: u32, i: usize) -> u32 {
         if head == NIL || self.n[head as usize].next[i] == NIL {
             if head != NIL {
@@ -523,24 +554,48 @@ impl Cut {
 
 /// `quantize(pixelData, nPixels, nQuantPixels, ...)` with kmeans = 0: palette and indices.
 pub fn mediancut(pixels: &[Px], colors: u32) -> (Vec<Px>, Vec<u8>) {
-    let mut h = create_pixel_hash(pixels);
-    // hash_to_list: prepend in foreach order (all three lists identical before sorting).
-    let entries = h.entries();
-    let scale = h.scale;
-    let mut lists = Lists { n: Vec::with_capacity(entries.len()) };
-    let mut head = NIL;
-    for (key, count) in entries {
-        let idx = lists.n.len() as u32;
-        lists.n.push(PixelList { next: [head; 3], prev: [NIL; 3], p: key.map(|v| v >> scale), flag: false, count });
-        if head != NIL {
-            lists.n[head as usize].prev = [idx; 3];
+    Prepared::new(pixels).mediancut(pixels, colors)
+}
+
+/// The colour-count-independent first half of `mediancut` (pixel hash, sorted lists), so
+/// several palette sizes of one image (mediancut_spot's two passes) build it once.
+pub struct Prepared {
+    h: PixelHash,
+    lists: Lists,
+    hl: [u32; 3],
+}
+
+impl Prepared {
+    pub fn new(pixels: &[Px]) -> Prepared {
+        let h = create_pixel_hash(pixels);
+        // hash_to_list: prepend in foreach order (all three lists identical before sorting).
+        let entries = h.entries();
+        let scale = h.scale;
+        let mut lists = Lists { n: Vec::with_capacity(entries.len()) };
+        let mut head = NIL;
+        for (key, count) in entries {
+            let idx = lists.n.len() as u32;
+            lists.n.push(PixelList { next: [head; 3], prev: [NIL; 3], p: key.map(|v| v >> scale), flag: false, count });
+            if head != NIL {
+                lists.n[head as usize].prev = [idx; 3];
+            }
+            head = idx;
         }
-        head = idx;
+        let mut hl = [head; 3];
+        for (i, h) in hl.iter_mut().enumerate() {
+            *h = lists.sort_desc(*h, i);
+        }
+        Prepared { h, lists, hl }
     }
-    let mut hl = [head; 3];
-    for (i, h) in hl.iter_mut().enumerate() {
-        *h = lists.mergesort(*h, i);
+
+    /// `quantize(…)` for `pixels` (the ones given to `new`) into `colors` entries. The cut
+    /// relinks the lists and annotate rewrites the hash values: both work on copies.
+    pub fn mediancut(&self, pixels: &[Px], colors: u32) -> (Vec<Px>, Vec<u8>) {
+        mediancut_from(self.h.clone(), self.lists.clone(), self.hl, pixels, colors)
     }
+}
+
+fn mediancut_from(mut h: PixelHash, lists: Lists, hl: [u32; 3], pixels: &[Px], colors: u32) -> (Vec<Px>, Vec<u8>) {
     let mut cut = Cut { lists, boxes: vec![] };
     let root = cut.median_cut(hl, pixels.len() as u32, colors);
     let mut n_entries = 0;
@@ -610,6 +665,52 @@ pub fn mediancut(pixels: &[Px], colors: u32) -> (Vec<Px>, Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `sort_desc` links exactly as Pillow's mergesort (order of ties included), random lists.
+    #[test]
+    fn sort_desc_matches_mergesort() {
+        let mut x: u32 = 12345;
+        for len in [0usize, 1, 2, 3, 7, 64, 1000, 4097] {
+            let mk = |x: &mut u32| {
+                let mut l = Lists { n: vec![] };
+                let mut head = NIL;
+                for _ in 0..len {
+                    *x ^= *x << 13;
+                    *x ^= *x >> 17;
+                    *x ^= *x << 5;
+                    let idx = l.n.len() as u32;
+                    // few distinct values per channel: many ties
+                    l.n.push(PixelList { next: [head; 3], prev: [NIL; 3], p: [(*x % 7) as u8, (*x >> 8) as u8 % 3, (*x >> 16) as u8], flag: false, count: 1 });
+                    if head != NIL {
+                        l.n[head as usize].prev = [idx; 3];
+                    }
+                    head = idx;
+                }
+                (l, head)
+            };
+            let seed = x;
+            let (mut a, ha) = mk(&mut x);
+            x = seed;
+            let (mut b, hb) = mk(&mut x);
+            for i in 0..3 {
+                let (ra, rb) = (a.mergesort(ha, i), b.sort_desc(hb, i));
+                let walk = |l: &Lists, mut c: u32| {
+                    let mut v = vec![];
+                    while c != NIL {
+                        v.push(c);
+                        c = l.n[c as usize].next[i];
+                    }
+                    v
+                };
+                assert_eq!(walk(&a, ra), walk(&b, rb), "len {len} channel {i}");
+                // prev links mirror next links
+                let w = walk(&b, rb);
+                for k in 0..w.len() {
+                    assert_eq!(b.n[w[k] as usize].prev[i], if k == 0 { NIL } else { w[k - 1] });
+                }
+            }
+        }
+    }
 
     #[test]
     fn find_prime_quirk() {

@@ -133,6 +133,20 @@ struct Stats {
     paused: bool,
 }
 
+/// Unrenewed leases of a distributed job back to its queue, logged with where the next worker
+/// continues (work::Resume from the lost worker's last heartbeat).
+fn expire_leases(j: &mut Job) {
+    let Some(q) = j.queue.as_mut() else { return };
+    for (i, w) in q.expire() {
+        let from = q.resume(i).metas;
+        j.log.push_back(if from > 0 {
+            format!("Chunk {i}: {w} svarte ikke; legges tilbake i køen (fortsetter etter {from} metafliser).")
+        } else {
+            format!("Chunk {i}: {w} svarte ikke; legges tilbake i køen.")
+        });
+    }
+}
+
 struct Job {
     id: String,
     mode: Mode,
@@ -1221,9 +1235,7 @@ impl Admin {
 
     fn distributed_json(&self, j: &mut Job, with_log: bool) -> Json {
         let running = j.state == "running";
-        for (i, w) in j.queue.as_mut().map(|q| q.expire()).unwrap_or_default() {
-            j.log.push_back(format!("Chunk {i}: {w} svarte ikke; legges tilbake i køen."));
-        }
+        expire_leases(j);
         let q = j.queue.as_ref().expect("distributed");
         let levels = |name: &str| {
             j.tasks.as_array().into_iter().flatten().find(|t| t["name"] == name).map(|t| json!([t["levels_from"], t["levels_to"]])).unwrap_or(json!([null, null]))
@@ -1294,10 +1306,11 @@ impl Admin {
         }
         let mut jobs = self.jobs.lock();
         for j in jobs.iter_mut().filter(|j| j.state == "running") {
-            let Some(q) = j.queue.as_mut() else { continue };
-            for (i, w) in q.expire() {
-                j.log.push_back(format!("Chunk {i}: {w} svarte ikke; legges tilbake i køen."));
+            if j.queue.is_none() {
+                continue;
             }
+            expire_leases(j);
+            let Some(q) = j.queue.as_mut() else { continue };
             let Some((i, c)) = q.claim(worker) else { continue };
             let (name, cache, grid) = q.tasks[c.task as usize].clone();
             let conf = match std::fs::read_to_string(self.job_conf_path(&j.id)) {
@@ -1312,7 +1325,7 @@ impl Admin {
             let out = json!({
                 "job": j.id, "chunk": i, "task": c.task, "name": name, "cache": cache, "grid": grid,
                 "z": c.z, "mx": [c.mx.0, c.mx.1], "my": [c.my.0, c.my.1], "concurrency": j.concurrency,
-                "names": j.names, "conf": conf,
+                "names": j.names, "conf": conf, "resume": q.resume(i).to_json(),
             });
             let id = j.id.clone();
             drop(jobs);
@@ -1331,7 +1344,7 @@ impl Admin {
             match jobs.iter_mut().find(|j| j.id == job && j.state == "running") {
                 Some(j) => {
                     j.last_activity = SystemTime::now();
-                    j.queue.as_mut().is_some_and(|q| q.heartbeat(chunk, worker, b["done"].as_u64().unwrap_or(0), b["tiles"].as_u64().unwrap_or(0)))
+                    j.queue.as_mut().is_some_and(|q| q.heartbeat(chunk, worker, b["done"].as_u64().unwrap_or(0), b["tiles"].as_u64().unwrap_or(0), crate::work::Resume::from_json(&b["resume"])))
                 }
                 None => false,
             }
@@ -1393,7 +1406,9 @@ impl Admin {
             let mut ws = self.workers.lock();
             if let Some(w) = ws.get_mut(worker) {
                 let metas = b["metatiles"].as_u64().unwrap_or(0);
-                w.bad_streak = if errors > 0 && errors >= metas { w.bad_streak + 1 } else { 0 };
+                // This lease's errors (`errors` also counts a skipped prefix's, see work::Resume).
+                let own = b["own_errors"].as_u64().unwrap_or(errors);
+                w.bad_streak = if own > 0 && own >= metas { w.bad_streak + 1 } else { 0 };
                 if w.bad_streak == QUARANTINE_STREAK {
                     warn!("admin: worker {worker}: {QUARANTINE_STREAK} chunks in a row failed completely; no more chunks for it");
                     if let Some(j) = self.jobs.lock().iter_mut().find(|j| j.id == job) {
@@ -1414,9 +1429,17 @@ impl Admin {
 
     fn release(&self, b: &Json) {
         let (job, chunk) = (b["job"].as_str().unwrap_or_default(), b["chunk"].as_u64().unwrap_or(u64::MAX) as usize);
-        if let Some(q) = self.jobs.lock().iter_mut().find(|j| j.id == job).and_then(|j| j.queue.as_mut()) && chunk < q.len() {
-            q.release(chunk);
+        let mut jobs = self.jobs.lock();
+        if let Some(j) = jobs.iter_mut().find(|j| j.id == job)
+            && let Some(q) = j.queue.as_mut()
+            && chunk < q.len()
+        {
+            let r = crate::work::Resume::from_json(&b["resume"]);
+            if q.release_by(chunk, b["worker"].as_str().unwrap_or("?"), r) && r.metas > 0 {
+                j.log.push_back(format!("Chunk {chunk}: levert tilbake etter {} metafliser; neste arbeider fortsetter derfra.", r.metas));
+            }
         }
+        drop(jobs);
         self.seen(b["worker"].as_str().unwrap_or("?"), None, None);
     }
 

@@ -36,6 +36,25 @@ pub struct Chunk {
     pub est: u32,
 }
 
+/// How far a chunk got before its lease ended: the first `metas` metatiles (worker order, after
+/// the coverage filter) are finished, with these tiles/errors. The next lease skips them, so a
+/// worker scaled down mid-chunk (HPA, or killed waiting on a slow render) doesn't cost the chunk.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct Resume {
+    pub metas: u64,
+    pub tiles: u64,
+    pub errors: u64,
+}
+
+impl Resume {
+    pub fn from_json(v: &Json) -> Resume {
+        Resume { metas: v["metas"].as_u64().unwrap_or(0), tiles: v["tiles"].as_u64().unwrap_or(0), errors: v["errors"].as_u64().unwrap_or(0) }
+    }
+    pub fn to_json(self) -> Json {
+        json!({ "metas": self.metas, "tiles": self.tiles, "errors": self.errors })
+    }
+}
+
 #[derive(Clone)]
 enum St {
     Pending,
@@ -49,6 +68,9 @@ pub struct Queue {
     pub tasks: Vec<(String, String, String)>,
     chunks: Vec<Chunk>,
     state: Vec<St>,
+    /// Per chunk: the finished prefix reported by its last lease (not persisted: an admin restart
+    /// re-renders from the start, as before).
+    resume: Vec<Resume>,
     cursor: usize,
     requeue: VecDeque<usize>,
     leased: HashSet<usize>,
@@ -107,6 +129,7 @@ impl Queue {
         Ok(Queue {
             tasks: tasks.iter().map(|t| (t.name.clone(), t.cg.cache.clone(), t.cg.grid.clone())).collect(),
             state: vec![St::Pending; chunks.len()],
+            resume: vec![Resume::default(); chunks.len()],
             chunks,
             cursor: 0,
             requeue: VecDeque::new(),
@@ -198,6 +221,31 @@ impl Queue {
         expired
     }
 
+    /// Where the next lease of chunk `i` starts.
+    pub fn resume(&self, i: usize) -> Resume {
+        self.resume.get(i).copied().unwrap_or_default()
+    }
+
+    /// Keep `r` if it is further than what chunk `i` had (a stale report never moves it back).
+    fn note_resume(&mut self, i: usize, r: Resume) {
+        if let Some(cur) = self.resume.get_mut(i) && r.metas > cur.metas && (r.metas as u32) <= self.chunks[i].est {
+            *cur = r;
+        }
+    }
+
+    /// The worker holding chunk `i` hands it back (SIGTERM) with its finished prefix; a release
+    /// from a worker that no longer holds the lease is ignored.
+    pub fn release_by(&mut self, i: usize, worker: &str, r: Resume) -> bool {
+        match self.state.get(i) {
+            Some(St::Leased { worker: w, .. }) if w == worker => {
+                self.note_resume(i, r);
+                self.release(i);
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn release(&mut self, i: usize) {
         if matches!(self.state[i], St::Leased { .. }) {
             self.leased.remove(&i);
@@ -217,6 +265,8 @@ impl Queue {
         for i in 0..self.state.len() {
             if matches!(self.state[i], St::Failed) {
                 self.failed -= 1;
+                // From the start: the failed metatiles may sit inside the finished prefix.
+                self.resume[i] = Resume::default();
                 self.state[i] = St::Pending;
                 self.requeue.push_back(i);
             }
@@ -246,8 +296,8 @@ impl Queue {
     }
 
     /// Renew `worker`'s lease on chunk `i`; false when it lost it (job stopped, expired).
-    pub fn heartbeat(&mut self, i: usize, worker: &str, done: u64, tiles: u64) -> bool {
-        match self.state.get_mut(i) {
+    pub fn heartbeat(&mut self, i: usize, worker: &str, done: u64, tiles: u64, resume: Resume) -> bool {
+        let keep = match self.state.get_mut(i) {
             Some(St::Leased { worker: w, until, done: d, tiles: t }) if w == worker => {
                 *until = Instant::now() + LEASE;
                 *d = done;
@@ -261,7 +311,11 @@ impl Queue {
                 true
             }
             _ => false,
+        };
+        if keep {
+            self.note_resume(i, resume);
         }
+        keep
     }
 
     pub fn complete_timed(&mut self, i: usize, tiles: u64, errors: u64, metatiles: u64, seconds: f64) -> bool {
@@ -373,13 +427,14 @@ pub async fn run_worker(mgr: Arc<TileManager>, admin: String, name: String, bind
         };
         let r = render_chunk(&mgr, &client, &admin, &name, &c, &tasks, &stop).await;
         match r {
-            Ok(Outcome::Done { tiles, errors, metas, messages, secs }) => {
-                info!("worker: {job} chunk {chunk}: {metas} metatiles, {tiles} tiles, {errors} errors in {secs:.1} s");
-                report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": tiles, "errors": errors, "metatiles": metas, "messages": messages, "seconds": secs })).await;
+            Ok(Outcome::Done { tiles, errors, own_errors, metas, messages, secs }) => {
+                info!("worker: {job} chunk {chunk}: {metas} metatiles rendered, {tiles} tiles, {errors} errors in {secs:.1} s");
+                report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": tiles, "errors": errors, "own_errors": own_errors, "metatiles": metas, "messages": messages, "seconds": secs })).await;
             }
             Ok(Outcome::Lost) => info!("worker: {job} chunk {chunk}: lease lost (job stopped?), abandoned"),
-            Ok(Outcome::Stopping) => {
-                report(&client, &admin, "release", json!({ "worker": name, "job": job, "chunk": chunk })).await;
+            Ok(Outcome::Stopping(r)) => {
+                info!("worker: {job} chunk {chunk}: handed back after {} metatiles", r.metas);
+                report(&client, &admin, "release", json!({ "worker": name, "job": job, "chunk": chunk, "resume": r.to_json() })).await;
             }
             Err(e) => {
                 warn!("worker: {job} chunk {chunk}: {e:#}");
@@ -408,9 +463,49 @@ async fn report(client: &reqwest::Client, admin: &str, what: &str, body: Json) {
 }
 
 enum Outcome {
-    Done { tiles: u64, errors: u64, metas: u64, messages: Vec<String>, secs: f64 },
+    /// `tiles`/`errors` include the skipped prefix (chunk totals); `own_errors`, `metas`, `secs`
+    /// are this lease's (quarantine streak, cost model).
+    Done { tiles: u64, errors: u64, own_errors: u64, metas: u64, messages: Vec<String>, secs: f64 },
     Lost,
-    Stopping,
+    Stopping(Resume),
+}
+
+/// Finished metatiles of a lease by position: `prefix` = how many leading ones are all done, with
+/// their tiles/errors (what a later lease may skip). Results arrive out of order (concurrency).
+#[derive(Default)]
+struct Prefix {
+    done: Vec<Option<(u64, bool)>>,
+    len: usize,
+    tiles: u64,
+    errors: u64,
+}
+
+impl Prefix {
+    fn new(n: usize) -> Prefix {
+        Prefix { done: vec![None; n], ..Default::default() }
+    }
+    fn finish(&mut self, i: usize, tiles: u64, failed: bool) {
+        if let Some(slot) = self.done.get_mut(i) {
+            *slot = Some((tiles, failed));
+        }
+        while let Some(Some((t, f))) = self.done.get(self.len) {
+            self.tiles += t;
+            self.errors += *f as u64;
+            self.len += 1;
+        }
+    }
+    /// The first `n` were finished by an earlier lease (counted in its `base`, not here).
+    fn finish_skipped(&mut self, n: usize) {
+        for slot in self.done.iter_mut().take(n) {
+            *slot = Some((0, false));
+        }
+        self.len = n.min(self.done.len());
+    }
+    /// Absolute resume point: `base` (what this lease skipped) plus the prefix finished since.
+    fn resume(&self, base: Resume) -> Resume {
+        // `len` already counts the skipped `base.metas`; `tiles`/`errors` only this lease's.
+        Resume { metas: self.len as u64, tiles: base.tiles + self.tiles, errors: base.errors + self.errors }
+    }
 }
 
 async fn render_chunk(
@@ -441,20 +536,28 @@ async fn render_chunk(
             }
         }
     }
+    // A previous lease's finished prefix (same task + coverage filter → same order): skip it.
+    let base = Resume::from_json(&c["resume"]);
+    let base = Resume { metas: base.metas.min(metas.len() as u64), ..base };
+    let skip = base.metas as usize;
+    let prefix = Arc::new(parking_lot::Mutex::new(Prefix::new(metas.len())));
+    prefix.lock().finish_skipped(skip);
     let conc = c["concurrency"].as_u64().unwrap_or(4).clamp(1, 64) as usize;
-    let (done, tiles) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+    let (done, tiles) = (Arc::new(AtomicU64::new(base.metas)), Arc::new(AtomicU64::new(base.tiles)));
     let lost = Arc::new(AtomicBool::new(false));
-    // Heartbeats renew the lease and carry progress; a refused one means the job was stopped.
+    // Heartbeats renew the lease and carry progress plus the resume point, so even a worker
+    // killed before it can hand the chunk back (SIGKILL after the grace period) loses ≤ 15 s.
     let hb = {
         let (client, url) = (client.clone(), format!("{admin}/_admin/work/heartbeat"));
         let body = json!({ "worker": name, "job": c["job"], "chunk": c["chunk"], "total": metas.len() });
-        let (done, tiles, lost) = (done.clone(), tiles.clone(), lost.clone());
+        let (done, tiles, lost, prefix) = (done.clone(), tiles.clone(), lost.clone(), prefix.clone());
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(HEARTBEAT).await;
                 let mut b = body.clone();
                 b["done"] = done.load(Ordering::Relaxed).into();
                 b["tiles"] = tiles.load(Ordering::Relaxed).into();
+                b["resume"] = prefix.lock().resume(base).to_json();
                 if let Ok(r) = post_json(&client, &url, &b).await && let Some(v) = r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Json>(&b).ok()) && v["keep"] == false {
                     lost.store(true, Ordering::SeqCst);
                 }
@@ -462,20 +565,23 @@ async fn render_chunk(
         })
     };
     let sem = Arc::new(Semaphore::new(conc));
-    let mut set: JoinSet<Result<usize>> = JoinSet::new();
+    let mut set: JoinSet<(usize, Result<usize>)> = JoinSet::new();
     let (mut errors, mut messages) = (0u64, vec![]);
-    let mut on_result = |r: Result<Result<usize>, tokio::task::JoinError>| match r {
-        Ok(Ok(n)) => {
+    let mut on_result = |r: Result<(usize, Result<usize>), tokio::task::JoinError>| match r {
+        Ok((i, Ok(n))) => {
             tiles.fetch_add(n as u64, Ordering::Relaxed);
             done.fetch_add(1, Ordering::Relaxed);
+            prefix.lock().finish(i, n as u64, false);
         }
-        Ok(Err(e)) => {
+        Ok((i, Err(e))) => {
             errors += 1;
             done.fetch_add(1, Ordering::Relaxed);
+            prefix.lock().finish(i, 0, true);
             if messages.len() < 5 {
                 messages.push(format!("{e:#}"));
             }
         }
+        // A panicked metatile: its index is lost, so the prefix stops there (re-rendered later).
         Err(e) => {
             errors += 1;
             done.fetch_add(1, Ordering::Relaxed);
@@ -484,7 +590,7 @@ async fn render_chunk(
             }
         }
     };
-    for main in metas.iter().copied() {
+    for (i, main) in metas.iter().copied().enumerate().skip(skip) {
         if stop.load(Ordering::SeqCst) || lost.load(Ordering::SeqCst) {
             break;
         }
@@ -492,7 +598,7 @@ async fn render_chunk(
         let (m, t) = (mgr.clone(), task.clone());
         set.spawn(async move {
             let _p = permit;
-            seed::process_meta(&m, &t, main, true).await.with_context(|| format!("metatile {main:?}"))
+            (i, seed::process_meta(&m, &t, main, true).await.with_context(|| format!("metatile {main:?}")))
         });
         while let Some(r) = set.try_join_next() {
             on_result(r);
@@ -506,9 +612,16 @@ async fn render_chunk(
         return Ok(Outcome::Lost);
     }
     if done.load(Ordering::Relaxed) < metas.len() as u64 && stop.load(Ordering::SeqCst) {
-        return Ok(Outcome::Stopping);
+        return Ok(Outcome::Stopping(prefix.lock().resume(base)));
     }
-    Ok(Outcome::Done { tiles: tiles.load(Ordering::Relaxed), errors, metas: metas.len() as u64, messages, secs: t0.elapsed().as_secs_f64() })
+    Ok(Outcome::Done {
+        tiles: tiles.load(Ordering::Relaxed),
+        errors: base.errors + errors,
+        own_errors: errors,
+        metas: (metas.len() - skip) as u64,
+        messages,
+        secs: t0.elapsed().as_secs_f64(),
+    })
 }
 
 #[cfg(test)]
@@ -520,6 +633,7 @@ mod tests {
         Queue {
             tasks: vec![("t".into(), "c".into(), "g".into())],
             state: vec![St::Pending; n],
+            resume: vec![Resume::default(); n],
             est_total: 2 * n as u64,
             per_task: vec![(0, 2 * n as u64)],
             chunks,
@@ -547,6 +661,57 @@ mod tests {
         assert_eq!(q.levels.get(&("c".into(), "g".into(), 1)), Some(&(4, 4.0)));
     }
 
+    /// The finished prefix grows only over gap-free positions, results arriving in any order;
+    /// skipped positions count toward it but not toward this lease's tiles/errors.
+    #[test]
+    fn prefix_tracks_gap_free_finish() {
+        let mut p = Prefix::new(6);
+        p.finish_skipped(2);
+        let base = Resume { metas: 2, tiles: 30, errors: 1 };
+        assert_eq!(p.resume(base), base);
+        p.finish(3, 10, false); // gap at 2
+        assert_eq!(p.resume(base).metas, 2);
+        p.finish(2, 5, true);
+        assert_eq!(p.resume(base), Resume { metas: 4, tiles: 45, errors: 2 });
+        p.finish(5, 1, false);
+        p.finish(4, 2, false);
+        assert_eq!(p.resume(base), Resume { metas: 6, tiles: 48, errors: 2 });
+    }
+
+    /// Resume points: kept from heartbeats and hand-backs of the lease holder only, never moved
+    /// back, handed to the next claim, reset when failed chunks are retried.
+    #[test]
+    fn resume_survives_release_and_expiry() {
+        let mut q = queue(2);
+        for c in &mut q.chunks {
+            c.est = 100;
+        }
+        let (a, _) = q.claim("w1").unwrap();
+        assert!(q.heartbeat(a, "w1", 10, 100, Resume { metas: 7, tiles: 70, errors: 0 }));
+        assert!(q.heartbeat(a, "w1", 10, 100, Resume { metas: 5, tiles: 50, errors: 0 })); // stale
+        assert_eq!(q.resume(a).metas, 7);
+        assert!(!q.release_by(a, "w2", Resume { metas: 50, tiles: 0, errors: 0 })); // not w2's
+        assert!(q.release_by(a, "w1", Resume { metas: 9, tiles: 90, errors: 1 }));
+        let (b, _) = q.claim("w2").unwrap();
+        assert_eq!(b, a);
+        assert_eq!(q.resume(b), Resume { metas: 9, tiles: 90, errors: 1 });
+        // Lease expires: the last heartbeat's point stays.
+        assert!(q.heartbeat(b, "w2", 0, 0, Resume { metas: 12, tiles: 120, errors: 1 }));
+        if let St::Leased { until, .. } = &mut q.state[b] {
+            *until = Instant::now() - Duration::from_secs(1);
+        }
+        assert_eq!(q.expire().len(), 1);
+        assert_eq!(q.resume(b).metas, 12);
+        // Beyond the chunk's size: ignored.
+        let (c, _) = q.claim("w3").unwrap();
+        assert!(q.heartbeat(c, "w3", 0, 0, Resume { metas: 101, tiles: 0, errors: 0 }));
+        assert_eq!(q.resume(c).metas, 12);
+        // Failed → retried from the start.
+        assert!(q.complete(c, 5, 1));
+        q.retry_failed();
+        assert_eq!(q.resume(c), Resume::default());
+    }
+
     #[test]
     fn claim_release_complete_restore() {
         let mut q = queue(5);
@@ -555,11 +720,11 @@ mod tests {
         assert_eq!((a, b, q.leased_count()), (0, 1, 2));
         q.release(a); // SIGTERM: back first
         assert_eq!(q.claim("w2").unwrap().0, 0);
-        assert!(q.heartbeat(1, "w2", 3, 40));
-        assert!(!q.heartbeat(1, "w1", 3, 40)); // not w1's lease
+        assert!(q.heartbeat(1, "w2", 3, 40, Resume::default()));
+        assert!(!q.heartbeat(1, "w1", 3, 40, Resume::default())); // not w1's lease
         assert!(q.complete(0, 10, 0) && q.complete(1, 5, 2) && !q.complete(1, 5, 0));
         assert_eq!((q.done, q.failed, q.tiles, q.errors, q.est_done), (1, 1, 15, 2, 2));
-        assert!(q.heartbeat(3, "w3", 0, 0)); // pending chunk adopted (admin restarted)
+        assert!(q.heartbeat(3, "w3", 0, 0, Resume::default())); // pending chunk adopted (admin restarted)
         assert_eq!(q.claim("w1").unwrap().0, 2);
         assert_eq!(q.claim("w1").unwrap().0, 4);
         assert!(q.claim("w1").is_none());
