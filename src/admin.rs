@@ -1755,7 +1755,10 @@ impl Admin {
         }
         let r = self.legends_inner(force).await;
         let v = match r {
-            Ok((made, failed)) => json!({ "at": iso(SystemTime::now()), "generated": made, "failed": failed }),
+            // unmapped: rules that render but the manifest neither shows nor ignores (style drift).
+            Ok((made, failed, unmapped)) => {
+                json!({ "at": iso(SystemTime::now()), "generated": made, "failed": failed, "unmapped": unmapped })
+            }
             Err(e) => json!({ "at": iso(SystemTime::now()), "error": format!("{e:#}") }),
         };
         info!("admin: legends: {v}");
@@ -1763,7 +1766,19 @@ impl Admin {
         self.legends_running.store(false, Ordering::SeqCst);
     }
 
-    async fn legends_inner(&self, force: bool) -> Result<(Vec<u32>, Vec<u32>)> {
+    /// Curated legend manifest (YAML) from RMAPPROXY_LEGEND_MANIFEST, a path or http(s) URL;
+    /// read on every run so a forced regen picks up edits. Unset = uncurated legends only.
+    async fn legend_manifest(client: &reqwest::Client) -> Result<Option<crate::legend::Manifest>> {
+        let Some(src) = std::env::var("RMAPPROXY_LEGEND_MANIFEST").ok().filter(|s| !s.is_empty()) else { return Ok(None) };
+        let text = if src.starts_with("http://") || src.starts_with("https://") {
+            client.get(&src).send().await?.error_for_status()?.text().await?
+        } else {
+            std::fs::read_to_string(&src)?
+        };
+        Ok(Some(crate::legend::Manifest::parse(&text).with_context(|| format!("legend manifest {src}"))?))
+    }
+
+    async fn legends_inner(&self, force: bool) -> Result<(Vec<u32>, Vec<u32>, Vec<String>)> {
         let cfg = &self.mgr.cfg;
         let cache = cfg.caches.get(&self.legend_cache).ok_or_else(|| anyhow!("no cache {}", self.legend_cache))?;
         let sources: Vec<(String, String)> = cache
@@ -1781,10 +1796,15 @@ impl Admin {
         // symbol-only ones (happened 2026-11-13: image lacked font-noto).
         let font = std::env::var_os("RMAPPROXY_LEGEND_FONT").map(PathBuf::from).unwrap_or_else(|| "/usr/share/fonts/noto/NotoSans-Regular.ttf".into());
         let text = Some(crate::legend::Text::load(&font).with_context(|| format!("legend font {}", font.display()))?);
-        let (mut made, mut failed) = (vec![], vec![]);
+        // Like the font: a broken manifest fails the run instead of dropping curated legends.
+        let manifest = Self::legend_manifest(&client).await.context("legend manifest")?;
+        let (mut made, mut failed, mut unmapped) = (vec![], vec![], std::collections::BTreeSet::new());
         for scale in LEGEND_SCALES {
             let out = self.legend_dir.join(format!("topo-{scale}.png"));
-            if out.exists() && !force {
+            let curated_done = manifest.as_ref().is_none_or(|m| {
+                m.regions.iter().all(|r| self.legend_dir.join(format!("topo-{}-{scale}.png", r.id)).exists())
+            });
+            if out.exists() && curated_done && !force {
                 continue;
             }
             // Each source's JSON legend at 96, 192, 384 dpi: ×1 / ×2 output, ×4 for tiny symbols.
@@ -1812,12 +1832,32 @@ impl Admin {
             });
             let res: Vec<Option<LegendRows>> = futures::future::join_all(fetches).await;
             let mut raw = vec![];
-            for per_src in res.chunks(3) {
+            for (per_src, (_, layers)) in res.chunks(3).zip(&sources) {
                 let [Some(r1), r2, r4] = per_src else { continue };
                 // ×2/×4 rows line up with ×1 when the source answered all three alike.
                 let pick = |r: &Option<LegendRows>, i: usize| r.as_ref().filter(|r| r.len() == r1.len()).and_then(|r| r[i].1.clone());
                 for (i, (label, icon)) in r1.iter().enumerate() {
-                    raw.push(crate::legend::RawItem { label: label.clone(), icons: [icon.clone(), pick(r2, i), pick(r4, i)] });
+                    raw.push(crate::legend::RawItem { key: format!("{layers}/{label}"), label: label.clone(), icons: [icon.clone(), pick(r2, i), pick(r4, i)] });
+                }
+            }
+            // Curated per-region legends: topo-<region>-<scale>.png/@2x.png/.json.
+            if let Some(m) = &manifest {
+                let syms = crate::legend::symbols(&raw);
+                let (legends, drift) = crate::legend::curate(m, &syms);
+                if !drift.is_empty() {
+                    warn!("legend 1:{scale}: {} rules not in legend manifest: {}", drift.len(), drift.join(", "));
+                }
+                unmapped.extend(drift);
+                if !syms.is_empty() {
+                    for c in &legends {
+                        let base = format!("topo-{}-{scale}", c.region.id);
+                        let png2 = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 2, text.as_ref()), crate::image::PNG_BALANCED)?;
+                        write_atomic(&self.legend_dir.join(format!("{base}@2x.png")), &png2)?;
+                        let json = crate::legend::to_json_curated(c, scale)?;
+                        write_atomic(&self.legend_dir.join(format!("{base}.json")), serde_json::to_vec(&json)?.as_slice())?;
+                        let png = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 1, text.as_ref()), crate::image::PNG_BALANCED)?;
+                        write_atomic(&self.legend_dir.join(format!("{base}.png")), &png)?;
+                    }
                 }
             }
             let items = crate::legend::build(raw);
@@ -1834,7 +1874,7 @@ impl Admin {
             write_atomic(&out, &png)?;
             made.push(scale);
         }
-        Ok((made, failed))
+        Ok((made, failed, unmapped.into_iter().collect()))
     }
 
     fn status(&self) -> Json {

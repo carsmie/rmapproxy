@@ -80,20 +80,26 @@ pub async fn shutdown_signal() {
     info!("shutting down");
 }
 
-/// `/legend/topo-<scale>.png`: files `serve --admin` writes to MAPPROXY_LEGEND_DIR (default
-/// `<cache base_dir>/legend`).
+/// Content type of a legend file name: topo-[<region>-]<scale>{.png,@2x.png,.json}, region
+/// `[a-z_]+` (curated legends); anything else (path components included) None.
+fn legend_kind(file: &str) -> Option<&'static str> {
+    let f = file.strip_prefix("topo-")?;
+    let (n, ct) = if let Some(n) = f.strip_suffix("@2x.png") {
+        (n, "image/png")
+    } else if let Some(n) = f.strip_suffix(".png") {
+        (n, "image/png")
+    } else {
+        (f.strip_suffix(".json")?, "application/json")
+    };
+    let (region, scale) = n.rsplit_once('-').unwrap_or(("", n));
+    let region_ok = n.contains('-') == !region.is_empty() && region.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
+    (region_ok && !scale.is_empty() && scale.bytes().all(|b| b.is_ascii_digit())).then_some(ct)
+}
+
+/// `/legend/topo-[<region>-]<scale>.png`: files `serve --admin` writes to MAPPROXY_LEGEND_DIR
+/// (default `<cache base_dir>/legend`).
 async fn legend(State(app): State<App>, Path(file): Path<String>) -> Response {
-    // topo-<scale>.png, topo-<scale>@2x.png, topo-<scale>.json only (no path components).
-    let kind = file.strip_prefix("topo-").and_then(|f| {
-        let (n, ct) = if let Some(n) = f.strip_suffix("@2x.png") {
-            (n, "image/png")
-        } else if let Some(n) = f.strip_suffix(".png") {
-            (n, "image/png")
-        } else {
-            (f.strip_suffix(".json")?, "application/json")
-        };
-        (!n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then_some(ct)
-    });
+    let kind = legend_kind(&file);
     let dir = std::env::var_os("MAPPROXY_LEGEND_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| app.mgr.cfg.globals.base_dir.join("legend"));
     match kind.map(|ct| (ct, std::fs::read(dir.join(&file)))) {
         Some((ct, Ok(data))) => (
@@ -378,4 +384,30 @@ fn wgs84_bbox(g: &TileGrid) -> [f64; 4] {
 
 fn xml_escape(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+}
+
+#[cfg(test)]
+mod legend_file_tests {
+    use super::legend_kind;
+
+    #[test]
+    fn legend_file_names() {
+        for (f, ct) in [
+            ("topo-25000.png", Some("image/png")),
+            ("topo-25000@2x.png", Some("image/png")),
+            ("topo-25000.json", Some("application/json")),
+            ("topo-main-25000.png", Some("image/png")),
+            ("topo-outer_islands-1000000@2x.png", Some("image/png")),
+            ("topo-rest-5000.json", Some("application/json")),
+            ("topo--25000.png", None),
+            ("topo-Main-25000.png", None),
+            ("topo-main-.png", None),
+            ("topo-../x-1.png", None),
+            ("topo-a/b-1.png", None),
+            ("topo-main-25000.txt", None),
+            ("legend-25000.png", None),
+        ] {
+            assert_eq!(legend_kind(f), ct, "{f}");
+        }
+    }
 }
