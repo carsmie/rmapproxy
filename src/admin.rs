@@ -524,25 +524,25 @@ impl Admin {
         let refresh = match mode {
             Mode::Seed => match req["refresh"].as_str().unwrap_or("all") {
                 r @ ("all" | "missing" | "default") => r.to_string(),
-                "older" => {
-                    let h = req["older_than_hours"].as_f64().filter(|h| *h > 0.0).ok_or_else(|| anyhow!("older_than_hours må være > 0"))?;
-                    format!("older:{h}")
-                }
+                r @ ("older" | "before") => cutoff_refresh(r, req)?,
                 r => bail!("ukjent refresh {r:?}"),
             },
             // all: whole area; default: the cache's valid_after.
             Mode::Cleanup => match req["refresh"].as_str().unwrap_or("all") {
                 r @ ("all" | "default") => r.to_string(),
-                "older" => {
-                    let h = req["older_than_hours"].as_f64().filter(|h| *h > 0.0).ok_or_else(|| anyhow!("older_than_hours må være > 0"))?;
-                    format!("older:{h}")
-                }
+                r @ ("older" | "before") => cutoff_refresh(r, req)?,
                 r => bail!("ukjent sletteutvalg {r:?}"),
             },
         };
         let refresh_value = |h: f64| -> Yaml {
             let mut m = Mapping::new();
             m.insert("hours".into(), h.into());
+            Yaml::Mapping(m)
+        };
+        // before:<iso> → {time: iso}, seed.rs before_timestamp's absolute form.
+        let time_value = |t: &str| -> Yaml {
+            let mut m = Mapping::new();
+            m.insert("time".into(), t.into());
             Yaml::Mapping(m)
         };
         let cache_names: HashSet<&str> =
@@ -640,6 +640,7 @@ impl Admin {
                 let need_own = || own.clone().ok_or_else(|| anyhow!("{name}: har ingen tidsgrense i seed.yaml; velg «Alle» eller «Eldre enn»"));
                 let cut = match refresh.as_str() {
                     r if r.starts_with("older:") => Some(refresh_value(r[6..].parse().unwrap_or(24.0))),
+                    r if r.starts_with("before:") => Some(time_value(&r[7..])),
                     "default" => Some(need_own()?),
                     // No coverage: without a cutoff a sweep empties the cache.
                     _ if from_cleanups => Some(need_own()?),
@@ -656,6 +657,9 @@ impl Admin {
                     }
                     r if r.starts_with("older:") => {
                         entry.insert("refresh_before".into(), refresh_value(r[6..].parse().unwrap_or(24.0)));
+                    }
+                    r if r.starts_with("before:") => {
+                        entry.insert("refresh_before".into(), time_value(&r[7..]));
                     }
                     _ => {
                         // all: re-render everything.
@@ -1998,6 +2002,21 @@ fn parse_iso(s: &str) -> Option<f64> {
     Some((days * 86400 + hh * 3600 + mm * 60 + ss) as f64 + frac)
 }
 
+/// `older` (older_than_hours > 0) → `older:<h>`; `before` (ISO time, not in the future: a
+/// future cutoff deletes/re-renders everything) → `before:<UTC iso>`.
+fn cutoff_refresh(r: &str, req: &Json) -> Result<String> {
+    if r == "older" {
+        let h = req["older_than_hours"].as_f64().filter(|h| *h > 0.0).ok_or_else(|| anyhow!("older_than_hours må være > 0"))?;
+        return Ok(format!("older:{h}"));
+    }
+    let s = req["before"].as_str().ok_or_else(|| anyhow!("before mangler (ISO 8601-tid)"))?;
+    let t = seed::parse_iso_time(s).map_err(|_| anyhow!("ugyldig tidspunkt {s:?} (f.eks. 2026-12-01T06:00:00Z)"))?;
+    if t > SystemTime::now() {
+        bail!("tidspunktet {s} er i fremtiden");
+    }
+    Ok(format!("before:{}", iso(t)))
+}
+
 fn url_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -2814,6 +2833,30 @@ mod tests {
         let names = vec!["oslo_city".to_string(), "bergen_city".to_string(), "tromsoe_city".to_string()];
         assert_eq!(percent(&names, &pr).map(|p| p.round()), Some(50.0));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// «Eldre enn dato» on a sweep replaces its remove_before with {time: …}, in UTC.
+    #[test]
+    fn sweep_before_date_sets_time_cutoff() {
+        let f = crate::e2e_tests::SweepFixture::new("before");
+        let opts = AdminOpts { mapproxy_conf: f.dir.join("mapproxy.yaml"), seed_conf: f.dir.join("seed.yaml"), assets: f.dir.clone(), login: None };
+        let a = Admin::new(f.mgr(), opts).unwrap();
+        let req = json!({"mode": "cleanup", "refresh": "before", "before": "2026-12-01T07:00:00+01:00", "tasks": [{"name": "sweep"}]});
+        let (conf, _, _, refresh) = a.build_conf(&req, Mode::Cleanup).unwrap();
+        assert_eq!(refresh, "before:2026-12-01T06:00:00Z");
+        let rb = &conf["cleanups"]["sweep"]["remove_before"];
+        assert_eq!(rb["time"].as_str(), Some("2026-12-01T06:00:00Z"), "{rb:?}");
+        assert!(rb.get("days").is_none());
+    }
+
+    #[test]
+    fn cutoff_refresh_modes() {
+        assert_eq!(cutoff_refresh("older", &json!({"older_than_hours": 6})).unwrap(), "older:6");
+        assert!(cutoff_refresh("older", &json!({"older_than_hours": 0})).is_err());
+        assert_eq!(cutoff_refresh("before", &json!({"before": "2026-12-01T07:00:00+01:00"})).unwrap(), "before:2026-12-01T06:00:00Z");
+        assert!(cutoff_refresh("before", &json!({})).is_err());
+        assert!(cutoff_refresh("before", &json!({"before": "1. desember"})).is_err());
+        assert!(cutoff_refresh("before", &json!({"before": "2999-01-01T00:00:00Z"})).is_err());
     }
 
     #[test]
