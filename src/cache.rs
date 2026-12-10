@@ -94,19 +94,40 @@ impl FileCache {
         fs::create_dir_all(&self.lock_dir).ok();
         let deadline = Instant::now() + self.lock_timeout;
         loop {
-            let f = OpenOptions::new().create(true).append(true).read(true).open(&path)
-                .with_context(|| format!("opening lock {}", path.display()))?;
+            // Each holder unlinks its file on drop, so between our open and flock the file can be
+            // deleted (NFS: ESTALE on flock, ENOENT/ESTALE on open) or replaced by a new one that
+            // another process locks. Both mean "just released": retry until we hold the file that
+            // is still at `path`.
+            let f = match OpenOptions::new().create(true).append(true).read(true).open(&path) {
+                Ok(f) => f,
+                Err(e) if retry_lock(&e) => {
+                    if Instant::now() >= deadline {
+                        bail!("lock timeout {}", path.display());
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(e) => return Err(e).with_context(|| format!("opening lock {}", path.display())),
+            };
             // zc.lockfile: flock(LOCK_EX | LOCK_NB), pid written for debugging.
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
-                let _ = (&f).write_all(format!(" {}\n", std::process::id()).as_bytes());
-                return Ok(TileLock { path, _file: f });
-            }
+            let err = if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                match same_file(&f, &path) {
+                    Ok(true) => {
+                        let _ = (&f).write_all(format!(" {}\n", std::process::id()).as_bytes());
+                        return Ok(TileLock { path, _file: f });
+                    }
+                    // Locked a file the previous holder already unlinked.
+                    Ok(false) => std::io::Error::from_raw_os_error(libc::ENOENT),
+                    Err(e) => e,
+                }
+            } else {
+                std::io::Error::last_os_error()
+            };
             // EWOULDBLOCK = held by another process. An unreachable NFS lock manager fails every
             // flock (ENOLCK); waiting would time out every metatile, so render unlocked: `nolock`
             // NFS never coordinated across nodes anyway, and tiles are written by atomic rename.
-            let err = std::io::Error::last_os_error();
             match err.raw_os_error() {
-                Some(libc::EWOULDBLOCK) | Some(libc::EINTR) => {}
+                _ if retry_lock(&err) => {}
                 Some(libc::ENOLCK) | Some(libc::EOPNOTSUPP) | Some(libc::ENOSYS) => {
                     static WARNED: std::sync::Once = std::sync::Once::new();
                     WARNED.call_once(|| tracing::warn!("tile locks unavailable in {} ({err}); rendering without locks", self.lock_dir.display()));
@@ -120,6 +141,19 @@ impl FileCache {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
+}
+
+/// Lock attempt errors that mean "held or just released": wait and reopen. ESTALE/ENOENT come
+/// from NFS when the holder unlinked the file we opened (another client's delete).
+fn retry_lock(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::EWOULDBLOCK) | Some(libc::EINTR) | Some(libc::ESTALE) | Some(libc::ENOENT))
+}
+
+/// Whether `f` is still the file at `path` (same device + inode), i.e. not unlinked or replaced.
+fn same_file(f: &File, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let (a, b) = (f.metadata()?, fs::metadata(path)?);
+    Ok(a.dev() == b.dev() && a.ino() == b.ino())
 }
 
 /// Held metatile lock; removed on drop (`REMOVE_ON_UNLOCK` on POSIX).
@@ -169,5 +203,47 @@ mod tests {
         );
         // md5("/tmp/cache"), as hashlib computes it.
         assert_eq!(c.lock_id, "0b6b5180c13288c5671bddf969c8f8c6");
+    }
+
+    /// Holders unlink the lock file on drop. A waiter that opened the old file and flocks it after
+    /// the unlink must not count as holding the lock while another process holds the new file.
+    #[test]
+    fn lock_excludes_across_unlink_on_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = std::env::temp_dir().join(format!("rmp-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let c = Arc::new(FileCache::new(dir.join("cache"), dir.join("locks"), 30.0, false));
+        let inside = Arc::new(AtomicUsize::new(0));
+        let max = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..8)
+            .map(|_| {
+                let (c, inside, max) = (c.clone(), inside.clone(), max.clone());
+                std::thread::spawn(move || {
+                    for _ in 0..300 {
+                        let _l = c.lock((1, 2, 3)).expect("lock");
+                        let n = inside.fetch_add(1, Ordering::SeqCst) + 1;
+                        max.fetch_max(n, Ordering::SeqCst);
+                        std::thread::yield_now();
+                        inside.fetch_sub(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(max.load(Ordering::SeqCst), 1, "two holders of one metatile lock at once");
+    }
+
+    #[test]
+    fn stale_and_vanished_lock_files_are_retried() {
+        for e in [libc::ESTALE, libc::ENOENT, libc::EWOULDBLOCK, libc::EINTR] {
+            assert!(retry_lock(&std::io::Error::from_raw_os_error(e)), "errno {e}");
+        }
+        for e in [libc::EACCES, libc::EIO, libc::ENOSPC] {
+            assert!(!retry_lock(&std::io::Error::from_raw_os_error(e)), "errno {e}");
+        }
     }
 }
