@@ -48,6 +48,50 @@ const HISTORY_MAX: usize = 100;
 /// Finished (deleted) jobs kept in memory for the job list.
 const DONE_KEEP: usize = 20;
 const LEGEND_SCALES: [u32; 8] = [5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000];
+
+#[derive(Clone, Debug, PartialEq)]
+struct LegendStyle {
+    prefix: String,
+    cache: String,
+    manifest: Option<String>,
+}
+
+#[derive(Default)]
+struct LegendRun {
+    made: Vec<String>,
+    failed: Vec<String>,
+    unmapped: std::collections::BTreeMap<String, Vec<String>>,
+    errors: std::collections::BTreeMap<String, String>,
+}
+
+fn legend_styles_from_env() -> Result<Vec<LegendStyle>> {
+    let var = |k: &str| std::env::var(k).ok().filter(|s| !s.trim().is_empty());
+    match var("RMAPPROXY_LEGEND_STYLES") {
+        Some(v) => parse_legend_styles(&v),
+        None => Ok(vec![LegendStyle {
+            prefix: "topo".into(),
+            cache: var("RMAPPROXY_LEGEND_CACHE").unwrap_or_else(|| "topo_cache".into()),
+            manifest: var("RMAPPROXY_LEGEND_MANIFEST"),
+        }]),
+    }
+}
+
+fn parse_legend_styles(v: &str) -> Result<Vec<LegendStyle>> {
+    let mut out: Vec<LegendStyle> = vec![];
+    for e in v.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let mut it = e.splitn(3, '=').map(str::trim);
+        let (prefix, cache) = (it.next().unwrap_or_default(), it.next().unwrap_or_default());
+        let manifest = it.next().filter(|m| !m.is_empty()).map(String::from);
+        // = server.rs legend_kind: topo or topo-<style>, style [a-z_]+.
+        let ok = prefix == "topo" || prefix.strip_prefix("topo-").is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+        anyhow::ensure!(ok, "{e:?}: prefix must be topo or topo-<style> ([a-z_])");
+        anyhow::ensure!(!cache.is_empty(), "{e:?}: cache missing (prefix=cache[=manifest])");
+        anyhow::ensure!(out.iter().all(|s| s.prefix != prefix), "{e:?}: prefix {prefix} twice");
+        out.push(LegendStyle { prefix: prefix.into(), cache: cache.into(), manifest });
+    }
+    anyhow::ensure!(!out.is_empty(), "no styles");
+    Ok(out)
+}
 /// refresh "missing": tiles from the last ~27 years count as fresh, so only missing ones render
 /// (the cutoff must stay after 1970).
 const MISSING_DAYS: u64 = 10000;
@@ -71,7 +115,7 @@ pub struct Admin {
     max_jobs: usize,
     stats_interval: Duration,
     ramp_secs: f64,
-    legend_cache: String,
+    legend_styles: Vec<LegendStyle>,
     legend_dir: PathBuf,
     /// seed.yaml with bases and merge keys applied.
     seed_conf: Yaml,
@@ -338,7 +382,7 @@ impl Admin {
             max_jobs: env_num("RMAPPROXY_ADMIN_MAX_JOBS", 2usize).max(1),
             stats_interval: Duration::from_secs(env_num("RMAPPROXY_ADMIN_STATS_INTERVAL", 900u64).max(60)),
             ramp_secs: env_num("RMAPPROXY_ADMIN_RAMP_SECS", 0u64) as f64,
-            legend_cache: std::env::var("RMAPPROXY_LEGEND_CACHE").unwrap_or_else(|_| "topo_cache".into()),
+            legend_styles: legend_styles_from_env().context("RMAPPROXY_LEGEND_STYLES")?,
             mgr,
             opts,
             base,
@@ -1777,8 +1821,12 @@ impl Admin {
         let r = self.legends_inner(force).await;
         let v = match r {
             // unmapped: rules that render but the manifest neither shows nor ignores (style drift).
-            Ok((made, failed, unmapped)) => {
-                json!({ "at": iso(SystemTime::now()), "generated": made, "failed": failed, "unmapped": unmapped })
+            Ok(r) => {
+                let mut v = json!({ "at": iso(SystemTime::now()), "generated": r.made, "failed": r.failed, "unmapped": r.unmapped });
+                if !r.errors.is_empty() {
+                    v["errors"] = json!(r.errors);
+                }
+                v
             }
             Err(e) => json!({ "at": iso(SystemTime::now()), "error": format!("{e:#}") }),
         };
@@ -1787,21 +1835,48 @@ impl Admin {
         self.legends_running.store(false, Ordering::SeqCst);
     }
 
-    /// Curated legend manifest (YAML) from RMAPPROXY_LEGEND_MANIFEST, a path or http(s) URL;
-    /// read on every run so a forced regen picks up edits. Unset = uncurated legends only.
-    async fn legend_manifest(client: &reqwest::Client) -> Result<Option<crate::legend::Manifest>> {
-        let Some(src) = std::env::var("RMAPPROXY_LEGEND_MANIFEST").ok().filter(|s| !s.is_empty()) else { return Ok(None) };
+    async fn legend_manifest(client: &reqwest::Client, src: Option<&str>) -> Result<Option<crate::legend::Manifest>> {
+        let Some(src) = src else { return Ok(None) };
         let text = if src.starts_with("http://") || src.starts_with("https://") {
-            client.get(&src).send().await?.error_for_status()?.text().await?
+            client.get(src).send().await?.error_for_status()?.text().await?
         } else {
-            std::fs::read_to_string(&src)?
+            std::fs::read_to_string(src)?
         };
         Ok(Some(crate::legend::Manifest::parse(&text).with_context(|| format!("legend manifest {src}"))?))
     }
 
-    async fn legends_inner(&self, force: bool) -> Result<(Vec<u32>, Vec<u32>, Vec<String>)> {
+    async fn legends_inner(&self, force: bool) -> Result<LegendRun> {
+        std::fs::create_dir_all(&self.legend_dir)?;
+        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let font = std::env::var_os("RMAPPROXY_LEGEND_FONT").map(PathBuf::from).unwrap_or_else(|| "/usr/share/fonts/noto/NotoSans-Regular.ttf".into());
+        let text = crate::legend::Text::load(&font).with_context(|| format!("legend font {}", font.display()))?;
+        // Styles one after another; a broken one (manifest, cache) doesn't stop the rest.
+        let mut run = LegendRun::default();
+        for st in &self.legend_styles {
+            match self.legends_style(st, force, &client, &text).await {
+                Ok((made, failed, unmapped)) => {
+                    run.made.extend(made.into_iter().map(|s| format!("{}-{s}", st.prefix)));
+                    run.failed.extend(failed.into_iter().map(|s| format!("{}-{s}", st.prefix)));
+                    if !unmapped.is_empty() {
+                        run.unmapped.insert(st.prefix.clone(), unmapped);
+                    }
+                }
+                Err(e) => {
+                    warn!("admin: legends {}: {e:#}", st.prefix);
+                    run.errors.insert(st.prefix.clone(), format!("{e:#}"));
+                }
+            }
+        }
+        if run.errors.len() == self.legend_styles.len() {
+            bail!("{}", run.errors.iter().map(|(p, e)| format!("{p}: {e}")).collect::<Vec<_>>().join("; "));
+        }
+        Ok(run)
+    }
+
+    /// One style: <prefix>-<scale>.* (uncurated) and <prefix>-<region>-<scale>.* (curated).
+    async fn legends_style(&self, st: &LegendStyle, force: bool, client: &reqwest::Client, text: &crate::legend::Text) -> Result<(Vec<u32>, Vec<u32>, Vec<String>)> {
         let cfg = &self.mgr.cfg;
-        let cache = cfg.caches.get(&self.legend_cache).ok_or_else(|| anyhow!("no cache {}", self.legend_cache))?;
+        let cache = cfg.caches.get(&st.cache).ok_or_else(|| anyhow!("no cache {}", st.cache))?;
         let sources: Vec<(String, String)> = cache
             .sources
             .iter()
@@ -1809,21 +1884,17 @@ impl Admin {
             .filter_map(|s| s.params.iter().find(|(k, _)| k == "layers").map(|(_, l)| (s.url.clone(), l.clone())))
             .collect();
         if sources.is_empty() {
-            bail!("{} has no WMS sources", self.legend_cache);
+            bail!("{} has no WMS sources", st.cache);
         }
-        std::fs::create_dir_all(&self.legend_dir)?;
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-        // Labels need a font: without one, fail rather than overwrite labelled legends with
-        // symbol-only ones (happened 2026-11-13: image lacked font-noto).
-        let font = std::env::var_os("RMAPPROXY_LEGEND_FONT").map(PathBuf::from).unwrap_or_else(|| "/usr/share/fonts/noto/NotoSans-Regular.ttf".into());
-        let text = Some(crate::legend::Text::load(&font).with_context(|| format!("legend font {}", font.display()))?);
-        // Like the font: a broken manifest fails the run instead of dropping curated legends.
-        let manifest = Self::legend_manifest(&client).await.context("legend manifest")?;
+        let text = Some(text);
+        let prefix = &st.prefix;
+        // Like the font: a broken manifest fails the style instead of dropping curated legends.
+        let manifest = Self::legend_manifest(client, st.manifest.as_deref()).await.context("legend manifest")?;
         let (mut made, mut failed, mut unmapped) = (vec![], vec![], std::collections::BTreeSet::new());
         for scale in LEGEND_SCALES {
-            let out = self.legend_dir.join(format!("topo-{scale}.png"));
+            let out = self.legend_dir.join(format!("{prefix}-{scale}.png"));
             let curated_done = manifest.as_ref().is_none_or(|m| {
-                m.regions.iter().all(|r| self.legend_dir.join(format!("topo-{}-{scale}.png", r.id)).exists())
+                m.regions.iter().all(|r| self.legend_dir.join(format!("{prefix}-{}-{scale}.png", r.id)).exists())
             });
             if out.exists() && curated_done && !force {
                 continue;
@@ -1861,7 +1932,7 @@ impl Admin {
                     raw.push(crate::legend::RawItem { key: format!("{layers}/{label}"), label: label.clone(), icons: [icon.clone(), pick(r2, i), pick(r4, i)] });
                 }
             }
-            // Curated per-region legends: topo-<region>-<scale>.png/@2x.png/.json.
+            // Curated per-region legends: <prefix>-<region>-<scale>.png/@2x.png/.json.
             if let Some(m) = &manifest {
                 let syms = crate::legend::symbols(&raw);
                 let (legends, drift) = crate::legend::curate(m, &syms);
@@ -1871,12 +1942,12 @@ impl Admin {
                 unmapped.extend(drift);
                 if !syms.is_empty() {
                     for c in &legends {
-                        let base = format!("topo-{}-{scale}", c.region.id);
-                        let png2 = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 2, text.as_ref()), crate::image::PNG_BALANCED)?;
+                        let base = format!("{prefix}-{}-{scale}", c.region.id);
+                        let png2 = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 2, text), crate::image::PNG_BALANCED)?;
                         write_atomic(&self.legend_dir.join(format!("{base}@2x.png")), &png2)?;
                         let json = crate::legend::to_json_curated(c, scale)?;
                         write_atomic(&self.legend_dir.join(format!("{base}.json")), serde_json::to_vec(&json)?.as_slice())?;
-                        let png = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 1, text.as_ref()), crate::image::PNG_BALANCED)?;
+                        let png = crate::image::encode_png_rgba(&crate::legend::render_curated(c, 1, text), crate::image::PNG_BALANCED)?;
                         write_atomic(&self.legend_dir.join(format!("{base}.png")), &png)?;
                     }
                 }
@@ -1886,12 +1957,12 @@ impl Admin {
                 failed.push(scale);
                 continue;
             }
-            let png2 = crate::image::encode_png_rgba(&crate::legend::render(&items, 2, text.as_ref()), crate::image::PNG_BALANCED)?;
-            write_atomic(&self.legend_dir.join(format!("topo-{scale}@2x.png")), &png2)?;
+            let png2 = crate::image::encode_png_rgba(&crate::legend::render(&items, 2, text), crate::image::PNG_BALANCED)?;
+            write_atomic(&self.legend_dir.join(format!("{prefix}-{scale}@2x.png")), &png2)?;
             let json = crate::legend::to_json(&items, scale)?;
-            write_atomic(&self.legend_dir.join(format!("topo-{scale}.json")), serde_json::to_vec(&json)?.as_slice())?;
+            write_atomic(&self.legend_dir.join(format!("{prefix}-{scale}.json")), serde_json::to_vec(&json)?.as_slice())?;
             // ×1 PNG last: its existence marks the scale done (skipped unless forced).
-            let png = crate::image::encode_png_rgba(&crate::legend::render(&items, 1, text.as_ref()), crate::image::PNG_BALANCED)?;
+            let png = crate::image::encode_png_rgba(&crate::legend::render(&items, 1, text), crate::image::PNG_BALANCED)?;
             write_atomic(&out, &png)?;
             made.push(scale);
         }
@@ -1905,9 +1976,17 @@ impl Admin {
         };
         // Running first, then newest first.
         jobs.sort_by_key(|j| !matches!(j["state"].as_str(), Some("running" | "stopping")));
-        let legends: serde_json::Map<String, Json> = LEGEND_SCALES
+        let files = |prefix: &str| -> serde_json::Map<String, Json> {
+            LEGEND_SCALES
+                .iter()
+                .map(|s| (s.to_string(), json!(self.legend_dir.join(format!("{prefix}-{s}.png")).metadata().ok().map(|m| m.len()))))
+                .collect()
+        };
+        let legends = files("topo");
+        let styles: Vec<Json> = self
+            .legend_styles
             .iter()
-            .map(|s| (s.to_string(), json!(self.legend_dir.join(format!("topo-{s}.png")).metadata().ok().map(|m| m.len()))))
+            .map(|st| json!({ "prefix": st.prefix, "cache": st.cache, "curated": st.manifest.is_some(), "files": files(&st.prefix) }))
             .collect();
         let (stats, scanning, waiting, paused) = {
             let s = self.stats.lock();
@@ -1932,6 +2011,7 @@ impl Admin {
             "disk": disk_usage(&self.base),
             "legend_dir": self.legend_dir,
             "legend_files": legends,
+            "legend_styles": styles,
             "legends_running": self.legends_running.load(Ordering::SeqCst),
             "legends_last": *self.legends_last.lock(),
         })
@@ -2885,6 +2965,18 @@ mod tests {
         let err = a.prepare(&req(json!(["nope"]))).err().unwrap().to_string();
         assert!(err.contains("has no grid nope"), "{err}");
         assert!(a.build_conf(&req(json!(3)), Mode::Seed).is_err());
+    }
+
+    #[test]
+    fn legend_styles_parse() {
+        let v = parse_legend_styles("topo=topo_cache=/m/legend.yaml, topo-graa=topo_graa_cache=https://x/y?a=b,topo-forenklet=topo_forenklet_cache").unwrap();
+        assert_eq!(v.len(), 3);
+        assert_eq!((v[0].prefix.as_str(), v[0].manifest.as_deref()), ("topo", Some("/m/legend.yaml")));
+        assert_eq!(v[1].manifest.as_deref(), Some("https://x/y?a=b"), "manifest may contain =");
+        assert_eq!((v[2].cache.as_str(), v[2].manifest.as_deref()), ("topo_forenklet_cache", None));
+        for bad in ["", "graa=topo_graa_cache", "topo-Graa=c", "topo-=c", "topo", "topo=a,topo=b", "topo-a-b=c"] {
+            assert!(parse_legend_styles(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

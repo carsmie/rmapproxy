@@ -80,8 +80,6 @@ pub async fn shutdown_signal() {
     info!("shutting down");
 }
 
-/// Content type of a legend file name: topo-[<region>-]<scale>{.png,@2x.png,.json}, region
-/// `[a-z_]+` (curated legends); anything else (path components included) None.
 fn legend_kind(file: &str) -> Option<&'static str> {
     let f = file.strip_prefix("topo-")?;
     let (n, ct) = if let Some(n) = f.strip_suffix("@2x.png") {
@@ -91,12 +89,13 @@ fn legend_kind(file: &str) -> Option<&'static str> {
     } else {
         (f.strip_suffix(".json")?, "application/json")
     };
-    let (region, scale) = n.rsplit_once('-').unwrap_or(("", n));
-    let region_ok = n.contains('-') == !region.is_empty() && region.bytes().all(|b| b.is_ascii_lowercase() || b == b'_');
-    (region_ok && !scale.is_empty() && scale.bytes().all(|b| b.is_ascii_digit())).then_some(ct)
+    let mut parts: Vec<&str> = n.split('-').collect();
+    let scale = parts.pop()?;
+    let names_ok = parts.len() <= 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    (names_ok && !scale.is_empty() && scale.bytes().all(|b| b.is_ascii_digit())).then_some(ct)
 }
 
-/// `/legend/topo-[<region>-]<scale>.png`: files `serve --admin` writes to MAPPROXY_LEGEND_DIR
+/// `/legend/topo-[<style>-][<region>-]<scale>.png`: files `serve --admin` writes to MAPPROXY_LEGEND_DIR
 /// (default `<cache base_dir>/legend`).
 async fn legend(State(app): State<App>, Path(file): Path<String>) -> Response {
     let kind = legend_kind(&file);
@@ -399,6 +398,11 @@ mod legend_file_tests {
             ("topo-main-25000.png", Some("image/png")),
             ("topo-outer_islands-1000000@2x.png", Some("image/png")),
             ("topo-rest-5000.json", Some("application/json")),
+            ("topo-graa-25000.png", Some("image/png")),
+            ("topo-graa-norge-25000@2x.png", Some("image/png")),
+            ("topo-forenklet-jan_mayen-5000.json", Some("application/json")),
+            ("topo-a-b-c-25000.png", None),
+            ("topo-graa--25000.png", None),
             ("topo--25000.png", None),
             ("topo-Main-25000.png", None),
             ("topo-main-.png", None),
