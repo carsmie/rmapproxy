@@ -9,7 +9,7 @@ RUN mkdir src && echo 'fn main() {}' > src/main.rs && cargo build --release --lo
 COPY src src
 RUN touch src/main.rs && cargo build --release --locked && strip target/release/rmapproxy
 
-FROM alpine:3.24
+FROM alpine:3.25
 # font-noto: legend labels (RMAPPROXY_LEGEND_FONT default).
 RUN apk upgrade --no-cache && apk add --no-cache font-noto && adduser -D -u 150 mapproxy
 COPY --from=build /src/target/release/rmapproxy /usr/local/bin/rmapproxy
