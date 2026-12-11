@@ -566,7 +566,24 @@ impl Admin {
             let mut entry = if from_cleanups {
                 cleanups.get(name.as_str()).and_then(|e| e.as_mapping()).cloned().ok_or_else(|| anyhow!("{name}: ugyldig opprydding i seed.yaml"))?
             } else if let Some(e) = seeds.get(name.as_str()) {
-                e.as_mapping().cloned().ok_or_else(|| anyhow!("{name}: ugyldig oppgave i seed.yaml"))?
+                let mut e = e.as_mapping().cloned().ok_or_else(|| anyhow!("{name}: ugyldig oppgave i seed.yaml"))?;
+                // GUI projection choice replaces the task's grids; load_tasks_from rejects a grid
+                // the cache lacks, and reprojects the coverage per grid.
+                match &t["grids"] {
+                    Json::Null => {}
+                    Json::String(a) if a == "all" => {
+                        e.remove("grids");
+                    }
+                    Json::Array(a) if !a.is_empty() => {
+                        let g = a.iter().map(|g| g.as_str().map(Yaml::from).ok_or_else(|| anyhow!("{name}: ugyldig grid {g}"))).collect::<Result<Vec<_>>>()?;
+                        e.insert("grids".into(), g.into());
+                    }
+                    g => bail!("{name}: grids må være \"all\" eller en liste, ikke {g}"),
+                }
+                if !t["grids"].is_null() {
+                    nt["grids"] = t["grids"].clone();
+                }
+                e
             } else if let Some(b) = t["bbox"].as_array() {
                 let b: Vec<f64> = b.iter().filter_map(|v| v.as_f64()).collect();
                 if b.len() != 4 || !(b[0] < b[2] && b[1] < b[3] && b[0] >= -180.0 && b[2] <= 180.0 && b[1] >= -90.0 && b[3] <= 90.0) {
@@ -2847,6 +2864,27 @@ mod tests {
         let rb = &conf["cleanups"]["sweep"]["remove_before"];
         assert_eq!(rb["time"].as_str(), Some("2026-12-01T06:00:00Z"), "{rb:?}");
         assert!(rb.get("days").is_none());
+    }
+
+    /// GUI projection choice: grids on a seed.yaml task replace its own; a grid the cache lacks fails.
+    #[test]
+    fn named_seed_task_takes_grid_override() {
+        let f = crate::e2e_tests::SweepFixture::new("grids");
+        let seed = f.dir.join("seed.yaml");
+        let mut text = std::fs::read_to_string(&seed).unwrap();
+        text.push_str("seeds:\n  area: {caches: [c], grids: [g], coverages: [box], levels: {to: 3}}\n");
+        std::fs::write(&seed, text).unwrap();
+        let opts = AdminOpts { mapproxy_conf: f.dir.join("mapproxy.yaml"), seed_conf: seed, assets: f.dir.clone(), login: None };
+        let a = Admin::new(f.mgr(), opts).unwrap();
+        let req = |g: Json| json!({"mode": "seed", "refresh": "all", "tasks": [{"name": "area", "levels_from": 0, "levels_to": 2, "grids": g}]});
+        let (conf, _, tasks, _) = a.build_conf(&req(json!(["g"])), Mode::Seed).unwrap();
+        assert_eq!(conf["seeds"]["area"]["grids"][0].as_str(), Some("g"));
+        assert_eq!(tasks[0]["grids"], json!(["g"]));
+        let (conf, _, _, _) = a.build_conf(&req(json!("all")), Mode::Seed).unwrap();
+        assert!(conf["seeds"]["area"].get("grids").is_none());
+        let err = a.prepare(&req(json!(["nope"]))).err().unwrap().to_string();
+        assert!(err.contains("has no grid nope"), "{err}");
+        assert!(a.build_conf(&req(json!(3)), Mode::Seed).is_err());
     }
 
     #[test]
