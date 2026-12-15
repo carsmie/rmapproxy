@@ -19,6 +19,9 @@ pub struct Schedule {
     pub weekday: Option<u64>,
     /// Seconds after midnight UTC.
     pub at: u64,
+    /// Run only every Nth such week (needs weekday): weeks since Monday 1970-01-05, so the cycle
+    /// survives restarts. 1 = every week.
+    pub every_weeks: u64,
     /// The job request, as the GUI would POST it.
     pub job: Json,
 }
@@ -45,7 +48,14 @@ impl Schedule {
             let at = parse_hhmm(at).ok_or_else(|| anyhow!("x-schedule.{name}: bad at {at:?} (HH:MM, UTC)"))?;
             let job = serde_json::to_value(v.get("job").ok_or_else(|| anyhow!("x-schedule.{name}: job missing"))?)?;
             let title = v.get("title").and_then(|t| t.as_str()).unwrap_or(&name).to_string();
-            out.push(Schedule { name, title, weekday, at, job });
+            let every_weeks = match v.get("every_weeks") {
+                None => 1,
+                Some(n) => n.as_u64().filter(|n| (1..=52).contains(n)).ok_or_else(|| anyhow!("x-schedule.{name}: every_weeks must be 1-52"))?,
+            };
+            if every_weeks > 1 && weekday.is_none() {
+                bail!("x-schedule.{name}: every_weeks needs a weekday");
+            }
+            out.push(Schedule { name, title, weekday, at, every_weeks, job });
         }
         Ok(out)
     }
@@ -60,12 +70,16 @@ impl Schedule {
         if let Some(w) = self.weekday {
             // 1970-01-01 was a Thursday (3 with Monday = 0).
             day -= (day + 3 + 7 - w) % 7;
+            // Back to a week in the cycle; day 4 = Monday 1970-01-05.
+            while self.every_weeks > 1 && !((day + 3) / 7).is_multiple_of(self.every_weeks) {
+                day -= 7;
+            }
         }
         UNIX_EPOCH + Duration::from_secs(day * DAY + self.at)
     }
 
     pub fn next_due(&self, now: SystemTime) -> SystemTime {
-        self.last_due(now) + Duration::from_secs(if self.weekday.is_some() { 7 * DAY } else { DAY })
+        self.last_due(now) + Duration::from_secs(if self.weekday.is_some() { 7 * DAY * self.every_weeks } else { DAY })
     }
 
     /// "søndag 01:00 UTC" / "hver dag 03:30 UTC" for the GUI.
@@ -73,6 +87,7 @@ impl Schedule {
         const NO: [&str; 7] = ["mandag", "tirsdag", "onsdag", "torsdag", "fredag", "lørdag", "søndag"];
         let hm = format!("{:02}:{:02} UTC", self.at / 3600, self.at % 3600 / 60);
         match self.weekday {
+            Some(w) if self.every_weeks > 1 => format!("{}. hver {} {hm}", self.every_weeks, NO[w as usize]),
             Some(w) => format!("hver {} {hm}", NO[w as usize]),
             None => format!("hver dag {hm}"),
         }
@@ -121,5 +136,22 @@ mod tests {
         assert!(bad("x-schedule: {s: {weekday: funday, at: '01:00', job: {}}}"));
         assert!(bad("x-schedule: {s: {at: '01:00'}}"));
         assert!(bad("x-schedule: {'a b': {at: '01:00', job: {}}}"));
+        assert!(bad("x-schedule: {s: {every_weeks: 4, at: '01:00', job: {}}}"));
+        assert!(bad("x-schedule: {s: {weekday: sun, every_weeks: 0, at: '01:00', job: {}}}"));
+    }
+
+    #[test]
+    fn every_n_weeks_keeps_its_cycle() {
+        // 2026-11-26T10:00:00Z, Thursday; Sunday 2026-11-22 is in week 2915 since 1970-01-05.
+        let now = at(1_795_687_200);
+        let s = sched("x-schedule: {s: {weekday: sun, every_weeks: 4, at: '06:00', job: {}}}");
+        let last = s.last_due(now);
+        let wk = |t: SystemTime| (t.duration_since(UNIX_EPOCH).unwrap().as_secs() / DAY + 3) / 7;
+        assert_eq!(wk(last) % 4, 0);
+        assert!(last <= now && now.duration_since(last).unwrap() < Duration::from_secs(28 * DAY));
+        assert_eq!(s.next_due(now).duration_since(last).unwrap(), Duration::from_secs(28 * DAY));
+        // Same answer at any moment of the cycle (restarts don't shift it).
+        assert_eq!(s.last_due(now + Duration::from_secs(9 * DAY)), last);
+        assert_eq!(s.describe(), "4. hver søndag 06:00 UTC");
     }
 }

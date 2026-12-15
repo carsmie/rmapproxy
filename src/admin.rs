@@ -665,7 +665,21 @@ impl Admin {
                 let mut c = Mapping::new();
                 c.insert("bbox".into(), b.clone().into());
                 c.insert("srs".into(), "EPSG:4326".into());
-                covs.insert(cov.clone().into(), Yaml::Mapping(c));
+                // clip: a seed.yaml coverage (e.g. norway) the bbox is cut to; without it a WGS84
+                // box in the north renders mostly open sea (2026-12-15 repair: 3.9M vs ~0.8M metatiles).
+                let c = match &t["clip"] {
+                    Json::Null => Yaml::Mapping(c),
+                    Json::String(k) => {
+                        let mut clip = coverages.get(k.as_str()).cloned().ok_or_else(|| anyhow!("{name}: ukjent dekning {k} i clip"))?;
+                        absolute_datasources(&mut clip, seed_dir);
+                        nt["clip"] = k.as_str().into();
+                        let mut m = Mapping::new();
+                        m.insert("intersection".into(), vec![Yaml::Mapping(c), clip].into());
+                        Yaml::Mapping(m)
+                    }
+                    v => bail!("{name}: clip må være navnet på en dekning, ikke {v}"),
+                };
+                covs.insert(cov.clone().into(), c);
                 let mut e = Mapping::new();
                 e.insert("caches".into(), caches_y.clone());
                 if let Some(g) = grids {
@@ -2965,6 +2979,27 @@ mod tests {
         let err = a.prepare(&req(json!(["nope"]))).err().unwrap().to_string();
         assert!(err.contains("has no grid nope"), "{err}");
         assert!(a.build_conf(&req(json!(3)), Mode::Seed).is_err());
+    }
+
+    /// An area task's clip cuts its bbox to a seed.yaml coverage: intersection in the job conf,
+    /// fewer metatiles estimated; an unknown coverage is refused.
+    #[test]
+    fn area_task_clip_intersects_coverage() {
+        let f = crate::e2e_tests::SweepFixture::new("clip");
+        let opts = AdminOpts { mapproxy_conf: f.dir.join("mapproxy.yaml"), seed_conf: f.dir.join("seed.yaml"), assets: f.dir.clone(), login: None };
+        let a = Admin::new(f.mgr(), opts).unwrap();
+        let req = |clip: Json| {
+            json!({"mode": "seed", "refresh": "all", "tasks": [{"name": "omr", "bbox": [0.01, 0.01, 9.4, 9.3], "caches": ["c"], "levels_from": 0, "levels_to": 4, "clip": clip}]})
+        };
+        let (conf, _, tasks, _) = a.build_conf(&req(json!("box")), Mode::Seed).unwrap();
+        let cov = &conf["coverages"]["omr_cov"]["intersection"];
+        assert_eq!(cov.as_sequence().map(Vec::len), Some(2), "{conf:?}");
+        assert_eq!(tasks[0]["clip"], "box");
+        let n = |clip: Json| a.estimate(&req(clip)).unwrap()["metatiles"].as_u64().unwrap();
+        let (clipped, whole) = (n(json!("box")), n(Json::Null));
+        assert!(clipped > 0 && clipped * 4 < whole, "clipped {clipped} vs whole {whole}");
+        assert!(a.build_conf(&req(json!("finnes_ikke")), Mode::Seed).is_err());
+        assert!(a.build_conf(&req(json!(1)), Mode::Seed).is_err());
     }
 
     #[test]
