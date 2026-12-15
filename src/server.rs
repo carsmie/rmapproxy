@@ -190,7 +190,7 @@ async fn kvp(State(app): State<App>, Query(q): Query<HashMap<String, String>>, h
             }
             tile(&app, p("layer"), p("tilematrixset"), p("tilematrix"), p("tilerow"), p("tilecol")).await
         }
-        "getcapabilities" => caps(&app, &headers, false),
+        "getcapabilities" => caps(&app, &headers),
         r => ows_error(StatusCode::BAD_REQUEST, "OperationNotSupported", &format!("unknown request {r}")),
     }
 }
@@ -219,7 +219,7 @@ async fn rest_tile(
 }
 
 async fn rest_caps(State(app): State<App>, headers: HeaderMap) -> Response {
-    caps(&app, &headers, true)
+    caps(&app, &headers)
 }
 
 #[allow(clippy::result_large_err)] // the error is the ready response
@@ -228,8 +228,10 @@ fn resolve(app: &App, layer: &str, set: &str) -> Result<Arc<CacheGrid>, Response
         .layers
         .get(layer)
         .ok_or_else(|| ows_error(StatusCode::BAD_REQUEST, "InvalidParameterValue", &format!("unknown layer: {layer}")))?;
+    // An alias TileMatrixSet serves its grid's cache (same tiles, nginx maps it to the same dir).
+    let grid = app.mgr.cfg.wmts.alias_target(set).unwrap_or(set);
     app.mgr
-        .cache_grid(cache, set)
+        .cache_grid(cache, grid)
         .ok_or_else(|| ows_error(StatusCode::BAD_REQUEST, "InvalidParameterValue", &format!("unknown tilematrixset: {set}")))
 }
 
@@ -289,12 +291,14 @@ fn base_url(app: &App, headers: &HeaderMap) -> String {
     if or.is_empty() { request_base(headers) } else { or.to_string() }
 }
 
-fn caps(app: &App, headers: &HeaderMap, restful: bool) -> Response {
+fn caps(app: &App, headers: &HeaderMap) -> Response {
     // Escaped once: from Host/X-Forwarded-Host when no public URL is configured, and only used in XML.
     let base = xml_escape(&base_url(app, headers));
     let cfg = &app.mgr.cfg;
+    let w = &cfg.wmts;
     let mut layers_xml = String::new();
-    let mut sets: Vec<&TileGrid> = vec![];
+    // (TileMatrixSet identifier, grid): an alias repeats its grid under its own name.
+    let mut sets: Vec<(&str, &TileGrid)> = vec![];
     let mut names: Vec<&String> = app.layers.keys().collect();
     names.sort_by_key(|n| cfg.layers.iter().position(|l| &&l.name == n));
     for name in names {
@@ -307,16 +311,19 @@ fn caps(app: &App, headers: &HeaderMap, restful: bool) -> Response {
         let ll = wgs84_bbox(grids[0]);
         let mut links = String::new();
         for g in &grids {
-            links.push_str(&format!("      <TileMatrixSetLink><TileMatrixSet>{}</TileMatrixSet></TileMatrixSetLink>\n", g.name));
-            if !sets.iter().any(|s| s.name == g.name) {
-                sets.push(g);
+            let aliases = w.set_aliases.iter().filter(|(_, t)| t == &g.name).map(|(a, _)| a.as_str());
+            for id in std::iter::once(g.name.as_str()).chain(aliases) {
+                links.push_str(&format!("      <TileMatrixSetLink><TileMatrixSet>{}</TileMatrixSet></TileMatrixSetLink>\n", xml_escape(id)));
+                if !sets.iter().any(|(s, _)| *s == id) {
+                    sets.push((id, g));
+                }
             }
         }
         layers_xml.push_str(&format!(
             "    <Layer>\n      <ows:Title>{}</ows:Title>\n      <ows:Abstract>{}</ows:Abstract>\n      \
              <ows:WGS84BoundingBox>\n        <ows:LowerCorner>{} {}</ows:LowerCorner>\n        \
              <ows:UpperCorner>{} {}</ows:UpperCorner>\n      </ows:WGS84BoundingBox>\n      \
-             <ows:Identifier>{}</ows:Identifier>\n      <Style>\n        <ows:Identifier>default</ows:Identifier>\n      </Style>\n      \
+             <ows:Identifier>{}</ows:Identifier>\n      <Style isDefault=\"true\">\n        <ows:Identifier>default</ows:Identifier>\n      </Style>\n      \
              <Format>image/png</Format>\n{links}      \
              <ResourceURL format=\"image/png\" resourceType=\"tile\" template=\"{base}/wmts/1.0.0/{}/{{Style}}/{{TileMatrixSet}}/{{TileMatrix}}/{{TileRow}}/{{TileCol}}.png\"/>\n    </Layer>\n",
             xml_escape(&l.title),
@@ -327,11 +334,16 @@ fn caps(app: &App, headers: &HeaderMap, restful: bool) -> Response {
         ));
     }
     let mut sets_xml = String::new();
-    for g in sets {
+    for (id, g) in sets {
         let epsg = g.srs.code.trim_start_matches("EPSG:");
+        let wkss = if google_maps_compatible(g) {
+            "      <WellKnownScaleSet>urn:ogc:def:wkss:OGC:1.0:GoogleMapsCompatible</WellKnownScaleSet>\n"
+        } else {
+            ""
+        };
         sets_xml.push_str(&format!(
-            "    <TileMatrixSet>\n      <ows:Identifier>{}</ows:Identifier>\n      <ows:SupportedCRS>urn:ogc:def:crs:EPSG::{epsg}</ows:SupportedCRS>\n",
-            g.name
+            "    <TileMatrixSet>\n      <ows:Identifier>{}</ows:Identifier>\n      <ows:SupportedCRS>urn:ogc:def:crs:EPSG::{epsg}</ows:SupportedCRS>\n{wkss}",
+            xml_escape(id)
         ));
         let mpu = if g.srs.geographic { 2.0 * std::f64::consts::PI * 6378137.0 / 360.0 } else { 1.0 };
         // WMTS TopLeftCorner is the grid's upper-left corner whatever its internal origin.
@@ -350,29 +362,78 @@ fn caps(app: &App, headers: &HeaderMap, restful: bool) -> Response {
         }
         sets_xml.push_str("    </TileMatrixSet>\n");
     }
-    let w = &cfg.wmts;
-    let ops = if restful {
-        String::new()
-    } else {
-        let op = |n: &str| {
+    let md = |k: &str| w.md.get(k).filter(|s| !s.is_empty()).map(|s| xml_escape(s));
+    // Optional element: omitted when the md key is unset (OWS 1.1 element order is fixed).
+    let el = |tag: &str, k: &str, ind: &str| md(k).map(|v| format!("{ind}<ows:{tag}>{v}</ows:{tag}>\n")).unwrap_or_default();
+    let mut ident_extra = el("Fees", "fees", "    ");
+    ident_extra.push_str(&el("AccessConstraints", "access_constraints", "    "));
+    let provider = match md("contact.organization") {
+        Some(org) => {
+            let site = md("provider_site").map(|s| format!("    <ows:ProviderSite xlink:href=\"{s}\"/>\n")).unwrap_or_default();
+            let i = "          ";
+            let phone = [el("Voice", "contact.phone", &format!("{i}  ")), el("Facsimile", "contact.fax", &format!("{i}  "))].concat();
+            let addr = [
+                el("DeliveryPoint", "contact.address", &format!("{i}  ")),
+                el("City", "contact.city", &format!("{i}  ")),
+                el("AdministrativeArea", "contact.state", &format!("{i}  ")),
+                el("PostalCode", "contact.postcode", &format!("{i}  ")),
+                el("Country", "contact.country", &format!("{i}  ")),
+                el("ElectronicMailAddress", "contact.email", &format!("{i}  ")),
+            ]
+            .concat();
+            let wrap = |tag: &str, inner: String| if inner.is_empty() { inner } else { format!("{i}<ows:{tag}>\n{inner}{i}</ows:{tag}>\n") };
+            let info = [wrap("Phone", phone), wrap("Address", addr)].concat();
+            let info = if info.is_empty() { info } else { format!("      <ows:ContactInfo>\n{info}      </ows:ContactInfo>\n") };
             format!(
-                "    <ows:Operation name=\"{n}\">\n      <ows:DCP>\n        <ows:HTTP>\n          <ows:Get xlink:href=\"{base}/service?\">\n            \
-                 <ows:Constraint name=\"GetEncoding\">\n              <ows:AllowedValues>\n                <ows:Value>KVP</ows:Value>\n              \
-                 </ows:AllowedValues>\n            </ows:Constraint>\n          </ows:Get>\n        </ows:HTTP>\n      </ows:DCP>\n    </ows:Operation>\n"
+                "  <ows:ServiceProvider>\n    <ows:ProviderName>{org}</ows:ProviderName>\n{site}    <ows:ServiceContact>\n{}{}{info}    </ows:ServiceContact>\n  </ows:ServiceProvider>\n",
+                el("IndividualName", "contact.person", "      "),
+                el("PositionName", "contact.position", "      "),
+            )
+        }
+        None => String::new(),
+    };
+    // Both encodings are served (KVP on /service, RESTful under /wmts/1.0.0), so both are advertised.
+    let op = |n: &str, rest: &str| {
+        let get = |href: &str, enc: &str| {
+            format!(
+                "        <ows:HTTP>\n          <ows:Get xlink:href=\"{href}\">\n            <ows:Constraint name=\"GetEncoding\">\n              \
+                 <ows:AllowedValues>\n                <ows:Value>{enc}</ows:Value>\n              </ows:AllowedValues>\n            \
+                 </ows:Constraint>\n          </ows:Get>\n        </ows:HTTP>\n"
             )
         };
-        format!("  <ows:OperationsMetadata>\n{}{}  </ows:OperationsMetadata>\n", op("GetCapabilities"), op("GetTile"))
+        format!(
+            "    <ows:Operation name=\"{n}\">\n      <ows:DCP>\n{}{}      </ows:DCP>\n    </ows:Operation>\n",
+            get(&format!("{base}/service?"), "KVP"),
+            get(&format!("{base}/wmts/1.0.0/{rest}"), "RESTful")
+        )
     };
+    let ops = format!("  <ows:OperationsMetadata>\n{}{}  </ows:OperationsMetadata>\n", op("GetCapabilities", "WMTSCapabilities.xml"), op("GetTile", ""));
     let body = format!(
         "<?xml version=\"1.0\"?>\n<Capabilities xmlns=\"http://www.opengis.net/wmts/1.0\" xmlns:ows=\"http://www.opengis.net/ows/1.1\" \
-         xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:gml=\"http://www.opengis.net/gml\" version=\"1.0.0\">\n  \
+         xmlns:xlink=\"http://www.w3.org/1999/xlink\" xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xmlns:gml=\"http://www.opengis.net/gml\" \
+         xsi:schemaLocation=\"http://www.opengis.net/wmts/1.0 http://schemas.opengis.net/wmts/1.0/wmtsGetCapabilities_response.xsd\" version=\"1.0.0\">\n  \
          <ows:ServiceIdentification>\n    <ows:Title>{}</ows:Title>\n    <ows:Abstract>{}</ows:Abstract>\n    \
-         <ows:ServiceType>OGC WMTS</ows:ServiceType>\n    <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>\n  </ows:ServiceIdentification>\n\
-         {ops}  <Contents>\n{layers_xml}{sets_xml}  </Contents>\n</Capabilities>\n",
+         <ows:ServiceType>OGC WMTS</ows:ServiceType>\n    <ows:ServiceTypeVersion>1.0.0</ows:ServiceTypeVersion>\n{ident_extra}  </ows:ServiceIdentification>\n\
+         {provider}{ops}  <Contents>\n{layers_xml}{sets_xml}  </Contents>\n</Capabilities>\n",
         xml_escape(&w.title),
         xml_escape(&w.abstract_)
     );
     (StatusCode::OK, [(header::CONTENT_TYPE, "application/xml")], body).into_response()
+}
+
+/// OGC GoogleMapsCompatible (WMTS 1.0 Annex E.4): EPSG:3857, 256 px tiles over the whole world,
+/// level z at 156543.0339 m/px / 2^z (a prefix of its levels is allowed).
+fn google_maps_compatible(g: &TileGrid) -> bool {
+    let half = std::f64::consts::PI * 6378137.0;
+    let r0 = 2.0 * half / 256.0;
+    let close = |a: f64, b: f64| (a - b).abs() <= b.abs() * 1e-9 + 1e-6;
+    matches!(g.srs.code.as_str(), "EPSG:3857" | "EPSG:900913")
+        && g.tile_size == (256, 256)
+        && close(g.bbox[0], -half)
+        && close(g.bbox[1], -half)
+        && close(g.bbox[2], half)
+        && close(g.bbox[3], half)
+        && g.res.iter().enumerate().all(|(z, &r)| close(r, r0 / 2f64.powi(z as i32)))
 }
 
 fn wgs84_bbox(g: &TileGrid) -> [f64; 4] {
@@ -413,5 +474,25 @@ mod legend_file_tests {
         ] {
             assert_eq!(legend_kind(f), ct, "{f}");
         }
+    }
+}
+
+#[cfg(test)]
+mod wkss_tests {
+    use super::google_maps_compatible;
+    use crate::grid::TileGrid;
+    use crate::srs::Srs;
+
+    #[test]
+    fn google_maps_compatible_only_for_the_standard_pyramid() {
+        let h = std::f64::consts::PI * 6378137.0;
+        let res: Vec<f64> = (0..19).map(|z| 2.0 * h / 256.0 / 2f64.powi(z)).collect();
+        let g = |code: &str, bbox: [f64; 4], ts: u32, res: Vec<f64>| TileGrid::new("x", Srs::new(code).unwrap(), bbox, (ts, ts), res, true);
+        assert!(google_maps_compatible(&g("EPSG:3857", [-h, -h, h, h], 256, res.clone())));
+        // A prefix of the levels is still the well-known set; HiDPI, other extents or SRS are not.
+        assert!(google_maps_compatible(&g("EPSG:3857", [-h, -h, h, h], 256, res[..5].to_vec())));
+        assert!(!google_maps_compatible(&g("EPSG:3857", [-h, -h, h, h], 512, res.iter().map(|r| r / 2.0).collect())));
+        assert!(!google_maps_compatible(&g("EPSG:3857", [0.0, 0.0, h, h], 256, res.clone())));
+        assert!(!google_maps_compatible(&g("EPSG:25833", [-2500000.0, 3500000.0, 3045984.0, 9045984.0], 256, res)));
     }
 }

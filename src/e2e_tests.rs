@@ -201,6 +201,70 @@ async fn capabilities_escape_a_forged_host() {
     }
 }
 
+/// WMTS md (provider, fees, constraints), both encodings, default style, and a TileMatrixSet alias
+/// that serves the aliased grid's tiles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn capabilities_metadata_and_set_alias() {
+    let env = Env::new("capsmd").await;
+    let conf = env.dir.join("mapproxy.yaml");
+    let y = std::fs::read_to_string(&conf).unwrap().replace(
+        "services:\n  wms: {}\n",
+        "services:\n  wms: {}\n  wmts:\n    tile_matrix_set_aliases: {legacy: g}\n    md:\n      title: T\n      fees: Ingen\n      \
+         access_constraints: 'CC BY 4.0 & co'\n      provider_site: 'https://example.org/'\n      \
+         contact: {organization: Org, city: Town, email: a@example.org}\n",
+    );
+    std::fs::write(&conf, y).unwrap();
+    let base = spawn(crate::server::app(env.mgr(0), None).unwrap()).await;
+    let client = reqwest::Client::new();
+    let caps = client.get(format!("{base}/wmts/1.0.0/WMTSCapabilities.xml")).send().await.unwrap().text().await.unwrap();
+    for want in [
+        "<ows:Fees>Ingen</ows:Fees>",
+        "<ows:AccessConstraints>CC BY 4.0 &amp; co</ows:AccessConstraints>",
+        "<ows:ProviderName>Org</ows:ProviderName>",
+        "<ows:ProviderSite xlink:href=\"https://example.org/\"/>",
+        "<ows:City>Town</ows:City>",
+        "<ows:ElectronicMailAddress>a@example.org</ows:ElectronicMailAddress>",
+        "<ows:Value>KVP</ows:Value>",
+        "<ows:Value>RESTful</ows:Value>",
+        "<Style isDefault=\"true\">",
+        "<TileMatrixSetLink><TileMatrixSet>g</TileMatrixSet></TileMatrixSetLink>\n      <TileMatrixSetLink><TileMatrixSet>legacy</TileMatrixSet></TileMatrixSetLink>",
+        "<ows:Identifier>legacy</ows:Identifier>",
+        "xsi:schemaLocation=",
+    ] {
+        assert!(caps.contains(want), "missing {want}: {caps}");
+    }
+    // Unset md keys leave no empty elements; a 16 px grid is not GoogleMapsCompatible.
+    assert!(!caps.contains("<ows:Voice>") && !caps.contains("WellKnownScaleSet"), "{caps}");
+    let kvp = client.get(format!("{base}/service?SERVICE=WMTS&REQUEST=GetCapabilities")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(kvp, caps);
+    let via = |set: &str| format!("{base}/wmts/1.0.0/l/default/{set}/1/0/0.png");
+    let a = client.get(via("g")).send().await.unwrap().bytes().await.unwrap();
+    let rendered = env.requests();
+    let r = client.get(via("legacy")).send().await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap(), a);
+    let r = client
+        .get(format!("{base}/service?SERVICE=WMTS&REQUEST=GetTile&VERSION=1.0.0&LAYER=l&STYLE=default&FORMAT=image/png&TILEMATRIXSET=legacy&TILEMATRIX=1&TILEROW=0&TILECOL=0"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.bytes().await.unwrap(), a);
+    assert_eq!(env.requests(), rendered, "the alias must hit the same cache, not render again");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_alias_must_name_a_cached_grid() {
+    let env = Env::new("aliasbad").await;
+    let conf = env.dir.join("mapproxy.yaml");
+    let y = std::fs::read_to_string(&conf).unwrap();
+    for (alias, err) in [("{x: nope}", "unknown or uncached grid 'nope'"), ("{g: g}", "already a grid")] {
+        std::fs::write(&conf, y.replace("services:\n  wms: {}\n", &format!("services:\n  wms: {{}}\n  wmts:\n    tile_matrix_set_aliases: {alias}\n"))).unwrap();
+        let e = format!("{:#}", Config::load(&conf).unwrap_err());
+        assert!(e.contains(err), "{alias}: {e}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wms_getmap_from_the_cache() {
     let env = Env::new("wms").await;

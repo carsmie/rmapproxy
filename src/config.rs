@@ -84,6 +84,36 @@ pub struct WmtsConf {
     pub title: String,
     pub abstract_: String,
     pub online_resource: String,
+    /// `md` as for WMS (fees, access_constraints, `contact.<key>`).
+    pub md: BTreeMap<String, String>,
+    /// `tile_matrix_set_aliases` (alias, grid), in config order (rMapproxy extension): an alias
+    /// serves the grid's cache under another TileMatrixSet name, e.g. a legacy one.
+    pub set_aliases: Vec<(String, String)>,
+}
+
+impl WmtsConf {
+    /// The grid an alias (or a grid name itself) stands for.
+    pub fn alias_target(&self, set: &str) -> Option<&str> {
+        self.set_aliases.iter().find(|(a, _)| a == set).map(|(_, g)| g.as_str())
+    }
+}
+
+/// `md` mapping as scalar strings; nested mappings (`contact`) flattened as `<key>.<subkey>`.
+fn flat_md(m: Option<&Value>) -> BTreeMap<String, String> {
+    let mut md = BTreeMap::new();
+    for (k, val) in m.and_then(|m| m.as_mapping()).into_iter().flatten() {
+        let Some(k) = k.as_str() else { continue };
+        if let Some(c) = val.as_mapping() {
+            for (ck, cv) in c {
+                if let (Some(ck), Some(cv)) = (ck.as_str(), str_of(cv)) {
+                    md.insert(format!("{k}.{ck}"), cv);
+                }
+            }
+        } else if let Some(val) = str_of(val) {
+            md.insert(k.to_string(), val);
+        }
+    }
+    md
 }
 
 #[derive(Debug, Clone)]
@@ -432,10 +462,25 @@ impl Config {
         layers_of(v.get("layers"), &mut layers);
 
         let md = get(&v, &["services", "wmts", "md"]);
+        let mut set_aliases = vec![];
+        if let Some(m) = get(&v, &["services", "wmts", "tile_matrix_set_aliases"]).and_then(|a| a.as_mapping()) {
+            for (a, g) in m {
+                let (Some(a), Some(g)) = (a.as_str(), g.as_str()) else { bail!("tile_matrix_set_aliases: alias: grid strings") };
+                if grids.contains_key(a) {
+                    bail!("tile_matrix_set_aliases: '{a}' is already a grid");
+                }
+                if !grids.contains_key(g) {
+                    bail!("tile_matrix_set_aliases: '{a}' -> unknown or uncached grid '{g}'");
+                }
+                set_aliases.push((a.to_string(), g.to_string()));
+            }
+        }
         let wmts = WmtsConf {
             title: md.and_then(|m| m.get("title")).and_then(str_of).unwrap_or_else(|| "WMTS".into()),
             abstract_: md.and_then(|m| m.get("abstract")).and_then(str_of).unwrap_or_default(),
             online_resource: md.and_then(|m| m.get("online_resource")).and_then(str_of).unwrap_or_default(),
+            md: flat_md(md),
+            set_aliases,
         };
 
         let wms = get(&v, &["services", "wms"]).map(|w| {
@@ -445,21 +490,7 @@ impl Config {
                     None => d.iter().map(|x| x.to_string()).collect(),
                 }
             };
-            let mut md = BTreeMap::new();
-            if let Some(m) = w.get("md").and_then(|m| m.as_mapping()) {
-                for (k, val) in m {
-                    let Some(k) = k.as_str() else { continue };
-                    if let Some(c) = val.as_mapping() {
-                        for (ck, cv) in c {
-                            if let (Some(ck), Some(cv)) = (ck.as_str(), str_of(cv)) {
-                                md.insert(format!("{k}.{ck}"), cv);
-                            }
-                        }
-                    } else if let Some(val) = str_of(val) {
-                        md.insert(k.to_string(), val);
-                    }
-                }
-            }
+            let md = flat_md(w.get("md"));
             let max_output_pixels = match w.get("max_output_pixels") {
                 Some(Value::Sequence(s)) if s.len() == 2 => s[0].as_u64().unwrap_or(4000) * s[1].as_u64().unwrap_or(4000),
                 Some(x) => x.as_u64().unwrap_or(4000 * 4000),
