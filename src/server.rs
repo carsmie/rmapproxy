@@ -370,7 +370,7 @@ fn caps(app: &App, headers: &HeaderMap) -> Response {
     let provider = match md("contact.organization") {
         Some(org) => {
             let site = md("provider_site").map(|s| format!("    <ows:ProviderSite xlink:href=\"{s}\"/>\n")).unwrap_or_default();
-            let i = "          ";
+            let i = "        ";
             let phone = [el("Voice", "contact.phone", &format!("{i}  ")), el("Facsimile", "contact.fax", &format!("{i}  "))].concat();
             let addr = [
                 el("DeliveryPoint", "contact.address", &format!("{i}  ")),
@@ -394,15 +394,16 @@ fn caps(app: &App, headers: &HeaderMap) -> Response {
     };
     // Both encodings are served (KVP on /service, RESTful under /wmts/1.0.0), so both are advertised.
     let op = |n: &str, rest: &str| {
+        // OWS 1.1: one DCP/HTTP, one Get per encoding.
         let get = |href: &str, enc: &str| {
             format!(
-                "        <ows:HTTP>\n          <ows:Get xlink:href=\"{href}\">\n            <ows:Constraint name=\"GetEncoding\">\n              \
+                "          <ows:Get xlink:href=\"{href}\">\n            <ows:Constraint name=\"GetEncoding\">\n              \
                  <ows:AllowedValues>\n                <ows:Value>{enc}</ows:Value>\n              </ows:AllowedValues>\n            \
-                 </ows:Constraint>\n          </ows:Get>\n        </ows:HTTP>\n"
+                 </ows:Constraint>\n          </ows:Get>\n"
             )
         };
         format!(
-            "    <ows:Operation name=\"{n}\">\n      <ows:DCP>\n{}{}      </ows:DCP>\n    </ows:Operation>\n",
+            "    <ows:Operation name=\"{n}\">\n      <ows:DCP>\n        <ows:HTTP>\n{}{}        </ows:HTTP>\n      </ows:DCP>\n    </ows:Operation>\n",
             get(&format!("{base}/service?"), "KVP"),
             get(&format!("{base}/wmts/1.0.0/{rest}"), "RESTful")
         )
