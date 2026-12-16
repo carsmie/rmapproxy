@@ -91,10 +91,13 @@ seed.yaml task with the same caches. `POST /_admin/jobs` with `mode: "refresh"` 
 seed job (`distributed: true` sends it to the workers) and one cleanup job in the admin pod, both
 validated before either starts; `GET /_admin/orders/{id}` gives their combined state. Levels are
 each grid's own (webmercator z is ~1.6 coarser than UTM z at 65°N); use a task per grid to differ.
-Standing jobs: seed.yaml `x-schedule: {<name>: {title, weekday?, at: 'HH:MM' UTC, job: <POST body>}}`
-(inert for mapproxy-seed) run from the admin, validated at startup; state in
-`.rmapproxy-admin/schedule.json`; `GET /_admin/schedules`, `POST /_admin/schedules/{name}/run|pause|resume`.
-A new entry first runs at its next due time; a run still going at the next due time skips it.
+Standing jobs: seed.yaml `x-schedule: {<name>: {title, weekday?, every_weeks?, at: 'HH:MM' UTC,
+clusters?: [glob], start_paused?, job: <POST body>}}` (inert for mapproxy-seed) run from the admin,
+validated at startup; state in `.rmapproxy-admin/schedule.json`; `GET /_admin/schedules` (with each
+entry's job body and `here`), `POST /_admin/schedules/{name}/run|pause|resume`.
+A new entry first runs at its next due time (`start_paused: true`: only after a resume); a run still
+going at the next due time skips it. `clusters` globs (`*`) match `TOPO_CLUSTER`: other clusters list
+the entry but never run it, so one seed.yaml can carry prod-only schedules.
 Cache statistics include tile ages per level (oldest, older than 7/30/90 days) inside/outside the
 seed.yaml coverage `RMAPPROXY_ADMIN_HOME_COVERAGE` (default `norway`; outside = not wholly inside).
 The scan (at start, every `RMAPPROXY_ADMIN_STATS_INTERVAL` s, after each job) stats every file; on

@@ -28,7 +28,7 @@ use crate::cache::write_atomic;
 use crate::config::load_yaml_with_bases;
 use crate::coverage::Coverage;
 use crate::login::{self, Login, ct_eq};
-use crate::schedule::Schedule;
+use crate::schedule::{Blackout, Schedule};
 use crate::seed::{self, Mode};
 use crate::tile::TileManager;
 use crate::work::Queue;
@@ -133,6 +133,10 @@ pub struct Admin {
     workers: Mutex<HashMap<String, WorkerInfo>>,
     /// seed.yaml `x-schedule` entries; an invalid one is listed with its error and never runs.
     schedules: Vec<Schedule>,
+    /// TOPO_CLUSTER: which x-schedule entries (`clusters:`) run here.
+    cluster: Option<String>,
+    /// seed.yaml `x-schedule-blackout`: freeze periods for the automatic runs.
+    blackouts: Vec<Blackout>,
     sched_errors: Mutex<HashMap<String, String>>,
     /// schedule.json: {name: {last_run, job_id, paused, last_error}}.
     sched_state: Mutex<Json>,
@@ -371,6 +375,7 @@ impl Admin {
         let tasks_json = task_list(&mgr, &seed_conf, &seed_dir);
         let home = home_areas(&mgr, &seed_conf, &seed_dir);
         let schedules = Schedule::load(&seed_conf).context("seed.yaml x-schedule")?;
+        let blackouts = Blackout::load(&seed_conf).context("seed.yaml x-schedule-blackout")?;
         let sched_state = std::fs::read_to_string(dir.join("schedule.json"))
             .ok()
             .and_then(|t| serde_json::from_str::<Json>(&t).ok())
@@ -399,6 +404,8 @@ impl Admin {
             legends_last: Mutex::new(None),
             workers: Mutex::new(HashMap::new()),
             schedules,
+            cluster: std::env::var("TOPO_CLUSTER").ok().filter(|c| !c.is_empty()),
+            blackouts,
             sched_errors: Mutex::new(HashMap::new()),
             sched_state: Mutex::new(sched_state),
             home: Arc::new(home),
@@ -1649,28 +1656,49 @@ impl Admin {
         self.jobs.lock().iter().any(|j| j.id == id && matches!(j.state, "running" | "stopping")).then_some(id)
     }
 
+    /// An entry seen for the first time counts from now: a deploy must not fire every job.
+    /// start_paused entries also wait for «Gjenoppta» (a new heavy seed is switched on by hand).
+    fn init_sched_state(&self) {
+        for s in &self.schedules {
+            if !self.sched_state.lock()[&s.name]["last_run"].is_string() {
+                self.sched_update(&s.name, |e| {
+                    e["last_run"] = iso(SystemTime::now()).into();
+                    if s.start_paused {
+                        e["paused"] = true.into();
+                    }
+                });
+            }
+        }
+    }
+
     async fn schedule_loop(self: Arc<Self>) {
         if self.schedules.is_empty() {
             return;
         }
-        // An entry seen for the first time counts from now: a deploy must not fire every job.
-        for s in &self.schedules {
-            if !self.sched_state.lock()[&s.name]["last_run"].is_string() {
-                self.sched_update(&s.name, |e| e["last_run"] = iso(SystemTime::now()).into());
-            }
-        }
+        self.init_sched_state();
         loop {
             tokio::time::sleep(Duration::from_secs(60)).await;
             let now = SystemTime::now();
             for s in &self.schedules {
-                if self.sched_errors.lock().contains_key(&s.name) {
+                if !s.applies_to(self.cluster.as_deref()) || self.sched_errors.lock().contains_key(&s.name) {
                     continue;
                 }
                 let (paused, last) = {
                     let st = self.sched_state.lock();
                     (st[&s.name]["paused"] == true, st[&s.name]["last_run"].as_str().and_then(parse_iso).unwrap_or(0.0))
                 };
-                if paused || last >= secs(s.last_due(now)) {
+                let due = s.last_due(now);
+                if paused || last >= secs(due) {
+                    continue;
+                }
+                // Frozen: skip this round (no catch-up when the period ends).
+                if let Some(b) = s.blackout(due, &self.blackouts) {
+                    let m = format!("Hoppet over {}: {} {}–{}.", iso(due), b.title, b.from_day, b.to_day);
+                    info!("admin: x-schedule.{}: {m}", s.name);
+                    self.sched_update(&s.name, |e| {
+                        e["last_run"] = iso(now).into();
+                        e["last_error"] = m.into();
+                    });
                     continue;
                 }
                 if let Some(id) = self.sched_running(&s.name) {
@@ -1695,6 +1723,9 @@ impl Admin {
     /// Start a standing job now (on schedule or from the GUI).
     fn run_schedule(self: &Arc<Self>, name: &str) -> Result<Json> {
         let s = self.schedules.iter().find(|s| s.name == name).ok_or_else(|| anyhow!("ukjent fast jobb {name:?}"))?;
+        if !s.applies_to(self.cluster.as_deref()) {
+            bail!("gjelder ikke denne klyngen ({}), bare {}", self.cluster.as_deref().unwrap_or("ukjent"), s.clusters.join(", "));
+        }
         if let Some(e) = self.sched_errors.lock().get(name) {
             bail!("ugyldig i seed.yaml: {e}");
         }
@@ -1739,14 +1770,24 @@ impl Admin {
                 let job_state = e["job_id"].as_str().and_then(|id| jobs.iter().find(|j| j.id == id)).map(|j| j.state);
                 json!({
                     "name": s.name, "title": s.title, "when": s.describe(),
-                    "next_run": iso(s.next_due(now)), "last_run": e["last_run"], "job_id": e["job_id"],
+                    "next_run": iso(s.next_run(now, &self.blackouts)),
+                    // Due times the freeze periods skip before next_run.
+                    "frozen": s.blackout(s.next_due(now), &self.blackouts).map(|b| json!({"title": b.title, "from": b.from_day, "to": b.to_day})), "last_run": e["last_run"], "job_id": e["job_id"],
                     "job_state": job_state, "paused": e["paused"] == true, "last_error": e["last_error"],
                     "invalid": errors.get(&s.name), "mode": s.job["mode"],
+                    // The GUI shows levels/refresh and asks /_admin/estimate with this body.
+                    "job": s.job, "clusters": s.clusters, "here": s.applies_to(self.cluster.as_deref()),
                     "tasks": s.job["tasks"].as_array().into_iter().flatten().filter_map(|t| t["name"].as_str()).collect::<Vec<_>>(),
                 })
             })
             .collect();
-        json!({ "schedules": list })
+        let blackouts: Vec<Json> = self
+            .blackouts
+            .iter()
+            .filter(|b| b.until > now)
+            .map(|b| json!({"title": b.title, "from": b.from_day, "to": b.to_day, "modes": b.modes, "active": b.from <= now}))
+            .collect();
+        json!({ "schedules": list, "blackouts": blackouts })
     }
 
     // ── cache statistics ────────────────────────────────────────────────────
@@ -2817,6 +2858,34 @@ mod tests {
         assert_eq!(z7["age"][1]["older_than_days"]["7"], 2);
         assert_eq!(z7["age"][1]["older_than_days"]["30"], 0);
         assert_eq!(c["age"][1]["count"], 5);
+    }
+
+    /// clusters: an entry for another cluster is listed (here=false) but never runs; start_paused
+    /// entries come up paused the first time and keep a later «Gjenoppta».
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn schedules_respect_cluster_and_start_paused() {
+        let f = crate::e2e_tests::SweepFixture::new("sched_cluster");
+        let seed = f.dir.join("seed.yaml");
+        let mut text = std::fs::read_to_string(&seed).unwrap();
+        text.push_str(
+            "x-schedule:\n  prod: {weekday: sat, at: '06:00', clusters: ['*-prod'], start_paused: true, job: {mode: cleanup, refresh: default, tasks: [{name: sweep}]}}\n  \
+             dev: {weekday: sat, at: '06:00', clusters: ['*-dev'], job: {mode: cleanup, refresh: default, tasks: [{name: sweep}]}}\n",
+        );
+        std::fs::write(&seed, text).unwrap();
+        let opts = AdminOpts { mapproxy_conf: f.dir.join("mapproxy.yaml"), seed_conf: seed, assets: f.dir.clone(), login: None };
+        let mut a = Admin::new(f.mgr(), opts).unwrap();
+        Arc::get_mut(&mut a).unwrap().cluster = Some("atgcp1-dev".into());
+        a.init_sched_state();
+        let v = a.schedules_json();
+        let l = v["schedules"].as_array().unwrap();
+        assert_eq!((l[0]["here"].clone(), l[0]["paused"].clone()), (json!(false), json!(true)), "{v}");
+        assert_eq!((l[1]["here"].clone(), l[1]["paused"].clone()), (json!(true), json!(false)), "{v}");
+        assert_eq!(l[0]["job"]["mode"], "cleanup");
+        assert!(format!("{:#}", a.run_schedule("prod").unwrap_err()).contains("gjelder ikke"));
+        // A resumed start_paused entry stays resumed after a restart (state wins).
+        a.set_paused("prod", false);
+        a.init_sched_state();
+        assert_eq!(a.schedules_json()["schedules"][0]["paused"], false);
     }
 
     /// x-schedule: valid entries list with their next run, an unknown task is flagged, pause sticks.
