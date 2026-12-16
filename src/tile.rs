@@ -68,6 +68,12 @@ pub struct TileManager {
     /// Bounds concurrent on-demand metatile renders (`RMAPPROXY_MAX_RENDERS`, 0 = unbounded);
     /// each render fetches all of the cache's sources at once. Seeding has its own `-c`.
     renders: Option<tokio::sync::Semaphore>,
+    /// Bounds tile files being written at once (`RMAPPROXY_STORE_PARALLEL`, default 32) across
+    /// all metatiles of this process. A metatile's tiles are stored in parallel so it stops
+    /// holding its seed slot through 16 serial NFS round trips; the cap keeps the load on the
+    /// share near today's (~27 serial writers per prod seed worker, 2026-12-16), so the gain
+    /// comes from fewer ops per tile, not from more pressure on Filestore.
+    stores: Arc<tokio::sync::Semaphore>,
 }
 
 impl TileManager {
@@ -77,6 +83,13 @@ impl TileManager {
             Err(_) => 32,
         };
         Self::with_max_renders(cfg, max_renders)
+    }
+
+    fn store_parallel() -> Result<usize> {
+        match std::env::var("RMAPPROXY_STORE_PARALLEL") {
+            Ok(v) => Ok(v.parse::<usize>().with_context(|| format!("RMAPPROXY_STORE_PARALLEL={v}"))?.max(1)),
+            Err(_) => Ok(32),
+        }
     }
 
     /// `new` with an explicit on-demand render limit (0 = unbounded).
@@ -138,7 +151,8 @@ impl TileManager {
             }
         }
         let renders = (max_renders > 0).then(|| tokio::sync::Semaphore::new(max_renders));
-        Ok(TileManager { cfg, caches, renders })
+        let stores = Arc::new(tokio::sync::Semaphore::new(Self::store_parallel()?));
+        Ok(TileManager { cfg, caches, renders, stores })
     }
 
     pub fn cache_grid(&self, cache: &str, grid: &str) -> Option<Arc<CacheGrid>> {
@@ -269,18 +283,31 @@ impl TileManager {
         .await??;
         crate::metrics::stage("encode_wall", t_enc.elapsed());
         if store && cacheable {
-            let cg2 = cg.clone();
-            let to_store: Vec<_> = encoded.iter().map(|(c, d, sc)| (*c, d.clone(), *sc)).collect();
             let t_store = std::time::Instant::now();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let t = std::time::Instant::now();
-                for (c, d, sc) in to_store {
-                    cg2.file.store(c, &d, sc)?;
+            let mut writes = tokio::task::JoinSet::new();
+            for (c, d, sc) in &encoded {
+                // Fair semaphore: metatiles queue FIFO for write slots.
+                let permit = self.stores.clone().acquire_owned().await?;
+                let (cg2, c, d, sc) = (cg.clone(), *c, d.clone(), *sc);
+                writes.spawn_blocking(move || -> Result<()> {
+                    let _p = permit;
+                    let t = std::time::Instant::now();
+                    let r = cg2.file.store(c, &d, sc);
+                    // Per tile, summed: comparable with the old serial loop's per-metatile sum.
+                    crate::metrics::stage("store", t.elapsed());
+                    r
+                });
+            }
+            // Every write runs to the end (blocking tasks can't be cancelled); first error wins.
+            let mut first_err = None;
+            while let Some(r) = writes.join_next().await {
+                if let Err(e) = r.map_err(anyhow::Error::from).and_then(|r| r) {
+                    first_err.get_or_insert(e);
                 }
-                crate::metrics::stage("store", t.elapsed());
-                Ok(())
-            })
-            .await??;
+            }
+            if let Some(e) = first_err {
+                return Err(e);
+            }
             crate::metrics::stage("store_wall", t_store.elapsed());
         } else if !cacheable {
             info!("metatile {:?} of {} not cached (source error)", meta.main_tile(), cg.cache);

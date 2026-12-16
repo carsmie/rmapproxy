@@ -20,6 +20,8 @@ pub struct FileCache {
     lock_id: String,
     lock_timeout: Duration,
     link_single_color: bool,
+    /// Colour files known to exist: one stat per colour per process instead of per tile.
+    colors: parking_lot::Mutex<std::collections::HashSet<[u8; 4]>>,
 }
 
 impl FileCache {
@@ -28,7 +30,7 @@ impl FileCache {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        FileCache { dir, lock_dir, lock_id, lock_timeout: Duration::from_secs_f64(lock_timeout), link_single_color }
+        FileCache { dir, lock_dir, lock_id, lock_timeout: Duration::from_secs_f64(lock_timeout), link_single_color, colors: Default::default() }
     }
 
     /// `tile_location_tc`: `<dir>/zz/xxx/xxx/xxx/yyy/yyy/yyy.png`.
@@ -55,36 +57,48 @@ impl FileCache {
 
     /// `store_tile`: write the encoded tile, or hardlink it to
     /// `single_color_tiles/<rrggbbaa>.png` when single-colour linking is on.
+    /// NFS round trips matter here (each is a Filestore op, ~25 ms under seed load): no
+    /// per-tile mkdir/stat/remove, both paths end in a rename that atomically replaces whatever
+    /// is at `loc` (file, hardlink or symlink — rename never follows the link).
     pub fn store(&self, coord: TileCoord, data: &[u8], single_color: Option<[u8; 4]>) -> Result<()> {
         let loc = self.tile_path(coord);
-        ensure_parent(&loc)?;
         match single_color.filter(|_| self.link_single_color) {
-            Some(c) => {
-                let hex: String = c.iter().map(|v| format!("{v:02x}")).collect();
-                let real = self.dir.join("single_color_tiles").join(format!("{hex}.png"));
-                if !real.exists() {
-                    ensure_parent(&real)?;
-                    write_atomic(&real, data)?;
-                }
-                if loc.symlink_metadata().is_ok() {
-                    let _ = fs::remove_file(&loc);
-                }
-                match fs::hard_link(&real, &loc) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                    // EMLINK: the colour file is at the fs link limit (~65000 on ext4). MapProxy
-                    // fails the tile here; a plain copy gives the same bytes.
-                    Err(e) if e.raw_os_error() == Some(libc::EMLINK) => write_atomic(&loc, data),
-                    Err(e) => Err(e).with_context(|| format!("linking {}", loc.display())),
-                }
-            }
-            None => {
-                if loc.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
-                    let _ = fs::remove_file(&loc);
-                }
-                write_atomic(&loc, data)
-            }
+            Some(c) => self.store_linked(&loc, c, data),
+            None => write_atomic(&loc, data),
         }
+    }
+
+    /// Hardlink under a temp name, then rename over the tile: 2 ops (was stat colour file +
+    /// lookup tile + remove + link, and not atomic for readers in between).
+    fn store_linked(&self, loc: &Path, c: [u8; 4], data: &[u8]) -> Result<()> {
+        let hex: String = c.iter().map(|v| format!("{v:02x}")).collect();
+        let real = self.dir.join("single_color_tiles").join(format!("{hex}.png"));
+        if !self.colors.lock().contains(&c) {
+            if !real.exists() {
+                write_atomic(&real, data)?;
+            }
+            self.colors.lock().insert(c);
+        }
+        let tmp = tmp_path(loc);
+        let mut linked = in_dir(&tmp, || fs::hard_link(&real, &tmp));
+        // ENOENT after in_dir made the tile dir = the colour file is gone (cleanup): rewrite it.
+        if linked.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            self.colors.lock().remove(&c);
+            write_atomic(&real, data)?;
+            self.colors.lock().insert(c);
+            linked = fs::hard_link(&real, &tmp);
+        }
+        match linked {
+            Ok(()) => {}
+            // EMLINK: the colour file is at the fs link limit (~65000 on ext4). MapProxy fails
+            // the tile here; a plain copy gives the same bytes.
+            Err(e) if e.raw_os_error() == Some(libc::EMLINK) => return write_atomic(loc, data),
+            Err(e) => return Err(e).with_context(|| format!("linking {}", loc.display())),
+        }
+        fs::rename(&tmp, loc).or_else(|e| {
+            let _ = fs::remove_file(&tmp);
+            Err(e).with_context(|| format!("linking {}", loc.display()))
+        })
     }
 
     /// Exclusive lock for a metatile (`TileCacheBase.lock`), blocking up to the lock timeout.
@@ -168,19 +182,36 @@ impl Drop for TileLock {
     }
 }
 
-fn ensure_parent(p: &Path) -> Result<()> {
-    if let Some(d) = p.parent() {
-        fs::create_dir_all(d).with_context(|| format!("creating {}", d.display()))?;
+/// Run `op` (which creates an entry next to `p`); on ENOENT create `p`'s directory and retry
+/// once. Tile dirs nearly always exist, so this saves create_dir_all's stat (an NFS GETATTR,
+/// never cached: our own writes keep changing the dir) on every tile.
+fn in_dir<T>(p: &Path, mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    match op() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(d) = p.parent() {
+                fs::create_dir_all(d)?;
+            }
+            op()
+        }
+        r => r,
     }
-    Ok(())
 }
 
-/// `util/fs.py::write_atomic`: random temp name in the same dir, then rename.
+/// Unique sibling temp name (64 random bits: no O_EXCL needed, see `write_atomic`).
+fn tmp_path(path: &Path) -> PathBuf {
+    PathBuf::from(format!("{}.tmp-{:016x}", path.display(), rand::random::<u64>()))
+}
+
+/// `util/fs.py::write_atomic`: random temp name in the same dir, then rename. Plain O_CREAT,
+/// not O_EXCL: an NFSv4.1 exclusive create parks its verifier in the file times, so the client
+/// follows every create with a SETATTR (≈1 extra op per tile in prod). The 64-bit name makes a
+/// clash with a live temp file practically impossible.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = PathBuf::from(format!("{}.tmp-{}", path.display(), rand::random_range(0..=99_999_999u32)));
+    let tmp = tmp_path(path);
     let res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let mut f = in_dir(&tmp, || OpenOptions::new().write(true).create(true).truncate(false).open(&tmp))?;
         f.write_all(data)?;
+        drop(f);
         fs::rename(&tmp, path)
     })();
     if res.is_err() {
@@ -245,5 +276,146 @@ mod tests {
         for e in [libc::EACCES, libc::EIO, libc::ENOSPC] {
             assert!(!retry_lock(&std::io::Error::from_raw_os_error(e)), "errno {e}");
         }
+    }
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rmp-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        d
+    }
+
+    /// Files under `d` whose name contains ".tmp-" (leftovers of interrupted writes).
+    fn temps(d: &Path) -> Vec<PathBuf> {
+        let mut out = vec![];
+        for e in fs::read_dir(d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(temps(&p));
+            } else if p.to_string_lossy().contains(".tmp-") {
+                out.push(p);
+            }
+        }
+        out
+    }
+
+    /// Plain tiles: missing dirs are made, and rename replaces a file, a single-colour hardlink
+    /// and a symlink alike (the symlink's target is left alone).
+    #[test]
+    fn store_replaces_file_link_and_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("store-plain");
+        let c = FileCache::new(dir.join("cache"), dir.join("locks"), 1.0, false);
+        let p = c.tile_path((1, 2, 3));
+        c.store((1, 2, 3), b"one", None).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"one");
+        c.store((1, 2, 3), b"two", None).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"two");
+        let other = dir.join("other.png");
+        fs::write(&other, b"shared").unwrap();
+        fs::remove_file(&p).unwrap();
+        fs::hard_link(&other, &p).unwrap();
+        c.store((1, 2, 3), b"three", None).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"three");
+        assert_eq!(fs::read(&other).unwrap(), b"shared");
+        assert_eq!(fs::metadata(&p).unwrap().nlink(), 1);
+        fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(&other, &p).unwrap();
+        c.store((1, 2, 3), b"four", None).unwrap();
+        assert!(!p.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&p).unwrap(), b"four");
+        assert_eq!(fs::read(&other).unwrap(), b"shared");
+        assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Single-colour tiles: linked to the colour file (also over an existing tile), and a colour
+    /// file removed behind the process's back (cleanup) is written again.
+    #[test]
+    fn store_links_single_colour_and_recovers_lost_colour_file() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = scratch("store-link");
+        let c = FileCache::new(dir.join("cache"), dir.join("locks"), 1.0, true);
+        let blue = [0, 0, 255, 255];
+        let colour = dir.join("cache/single_color_tiles/0000ffff.png");
+        let ino = |p: &Path| fs::metadata(p).unwrap().ino();
+        c.store((1, 2, 3), b"blue", Some(blue)).unwrap();
+        assert_eq!(ino(&c.tile_path((1, 2, 3))), ino(&colour));
+        // Over an existing plain tile (refresh) and into a new tile dir.
+        c.store((5, 6, 3), b"old", None).unwrap();
+        c.store((5, 6, 3), b"blue", Some(blue)).unwrap();
+        assert_eq!(ino(&c.tile_path((5, 6, 3))), ino(&colour));
+        c.store((7_000, 6, 3), b"blue", Some(blue)).unwrap();
+        assert_eq!(ino(&c.tile_path((7_000, 6, 3))), ino(&colour));
+        // The process still believes the colour file exists.
+        fs::remove_file(&colour).unwrap();
+        c.store((1, 2, 3), b"blue", Some(blue)).unwrap();
+        assert_eq!(fs::read(&colour).unwrap(), b"blue");
+        assert_eq!(ino(&c.tile_path((1, 2, 3))), ino(&colour));
+        assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed rename leaves no temp file behind.
+    #[test]
+    fn write_atomic_cleans_up_on_failure() {
+        let dir = scratch("store-fail");
+        let target = dir.join("a/b.png");
+        fs::create_dir_all(&target).unwrap();
+        assert!(write_atomic(&target, b"x").is_err());
+        assert!(temps(&dir).is_empty(), "{:?}", temps(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+    /// The pre-2026-12-16 store (stat dir, lookup tile, O_EXCL create + SETATTR on NFS, remove
+    /// before link): reference for `store_syscalls` only.
+    fn legacy_store(c: &FileCache, coord: TileCoord, data: &[u8], sc: Option<[u8; 4]>) {
+        let loc = c.tile_path(coord);
+        fs::create_dir_all(loc.parent().unwrap()).unwrap();
+        let write = |p: &Path| {
+            let tmp = PathBuf::from(format!("{}.tmp-{}", p.display(), rand::random_range(0..=99_999_999u32)));
+            let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp).unwrap();
+            f.write_all(data).unwrap();
+            drop(f);
+            fs::rename(&tmp, p).unwrap();
+        };
+        match sc {
+            Some(c4) => {
+                let hex: String = c4.iter().map(|v| format!("{v:02x}")).collect();
+                let real = c.dir.join("single_color_tiles").join(format!("{hex}.png"));
+                if !real.exists() {
+                    fs::create_dir_all(real.parent().unwrap()).unwrap();
+                    write(&real);
+                }
+                if loc.symlink_metadata().is_ok() {
+                    let _ = fs::remove_file(&loc);
+                }
+                fs::hard_link(&real, &loc).unwrap();
+            }
+            None => {
+                if loc.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) {
+                    let _ = fs::remove_file(&loc);
+                }
+                write(&loc);
+            }
+        }
+    }
+
+    /// Syscall counting harness: 100 4x4 metatiles stored twice (new, then refresh), plain or
+    /// single-colour (RMP_SC=1), old or new code (RMP_LEGACY=1). Run under `perf trace -s`.
+    #[test]
+    #[ignore]
+    fn store_syscalls() {
+        let legacy = std::env::var("RMP_LEGACY").is_ok();
+        let sc = std::env::var("RMP_SC").is_ok().then_some([0, 0, 255, 255]);
+        let dir = scratch(if legacy { "bench-old" } else { "bench-new" });
+        let c = FileCache::new(dir.join("cache"), dir.join("locks"), 1.0, true);
+        let data = vec![7u8; 60_000];
+        for _round in 0..2 {
+            for m in 0..100 {
+                for (dx, dy) in (0..4).flat_map(|x| (0..4).map(move |y| (x, y))) {
+                    let t = (m * 4 + dx, dy, 15);
+                    if legacy { legacy_store(&c, t, &data, sc) } else { c.store(t, &data, sc).unwrap() }
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

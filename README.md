@@ -22,6 +22,8 @@ source URL and per-metatile timings.
 
 `RMAPPROXY_MAX_RENDERS` (default 32, 0 = unbounded) caps the metatiles `serve` renders on
 demand at once; requests for tiles of a metatile already being rendered wait for it.
+`RMAPPROXY_STORE_PARALLEL` (default 32) caps tile files written at once per process; a
+metatile's tiles are written in parallel within that cap (on NFS each write is ~4 round trips).
 `RMAPPROXY_METRICS_ADDR` (default off) serves Prometheus `GET /metrics` from `serve` and
 `seed-worker` on its own port, so metrics stay off the public service port.
 `RMAPPROXY_AFFINITY_HEADER` (default off) adds `<header>: <source>|<cx>|<cy>` to every source
