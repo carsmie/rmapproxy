@@ -84,7 +84,9 @@ other seeders' progress files, cache statistics, legends, history); the GUI live
 tnt-rmapproxy's `admin/`. A seed job can be distributed: the admin splits it into chunks
 (≤16×16 metatiles of one level that touch the coverage) and `rmapproxy seed-worker --admin URL`
 pods lease, render and report them (`src/work.rs`; leases expire after 2 min, SIGTERM hands the
-chunk back). Heartbeats (15 s) and the hand-back carry the chunk's finished prefix, so the next lease
+chunk back). A chunk with only slow metatiles left in flight does not idle its worker: it leases
+the next one (≤ 4 per worker) into the freed permits of the job's shared `concurrency` (so
+in-flight metatiles per worker stay ≤ `concurrency`). Heartbeats (15 s) and the hand-back carry the chunk's finished prefix, so the next lease
 skips it: a worker scaled down or killed mid-chunk loses at most its in-flight metatiles and ~15 s. Verified: the chunked job writes exactly the tile set of `rmapproxy seed` for the
 same tasks (3 237/3 237 files, byte-identical, incl. a polygon coverage).
 `bbox` tasks take `grids`: `"all"` (every grid of the cache) or a list; default is the grids of the

@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -24,6 +24,8 @@ const BLOCK: i64 = 16;
 /// A lease not renewed for this long is given to another worker.
 pub const LEASE: Duration = Duration::from_secs(120);
 const HEARTBEAT: Duration = Duration::from_secs(15);
+/// Chunks one worker holds at once: the current one plus ones leased while earlier ones drain.
+const WORKER_CHUNKS: usize = 4;
 const MAX_CHUNKS: usize = 5_000_000;
 
 #[derive(Clone)]
@@ -354,6 +356,10 @@ impl Queue {
 // ── worker ──────────────────────────────────────────────────────────────────
 
 /// `rmapproxy seed-worker`: lease chunks from the admin at `admin` until SIGTERM.
+///
+/// A chunk whose metatiles are all started but not finished (a few slow renders, e.g. lag08 z10
+/// at minutes each) no longer idles the worker: once free permits exist it leases the next chunk,
+/// which shares the job's semaphore, so in-flight metatiles stay ≤ the job's concurrency.
 pub async fn run_worker(mgr: Arc<TileManager>, admin: String, name: String, bind: String) -> Result<()> {
     let admin = admin.trim_end_matches('/').to_string();
     let stop = Arc::new(AtomicBool::new(false));
@@ -361,7 +367,7 @@ pub async fn run_worker(mgr: Arc<TileManager>, admin: String, name: String, bind
         let stop = stop.clone();
         tokio::spawn(async move {
             crate::server::shutdown_signal().await;
-            info!("worker: stopping after the current chunk's in-flight metatiles");
+            info!("worker: stopping after the current chunks' in-flight metatiles");
             stop.store(true, Ordering::SeqCst);
         });
     }
@@ -377,8 +383,23 @@ pub async fn run_worker(mgr: Arc<TileManager>, admin: String, name: String, bind
     }
     let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).default_headers(headers).build()?;
     let mut task_cache: HashMap<String, Arc<Vec<Arc<SeedTask>>>> = HashMap::new();
+    // The job's metatile permits, shared by all its chunks on this worker.
+    let mut permits: Option<(String, Arc<Semaphore>)> = None;
+    // Leased chunks still starting metatiles; the next lease waits until this is 0.
+    let starting = Arc::new(AtomicUsize::new(0));
+    let mut running: JoinSet<()> = JoinSet::new();
     info!("worker {name}: leasing chunks from {admin}");
     while !stop.load(Ordering::SeqCst) {
+        while running.try_join_next().is_some() {}
+        let room = running.is_empty()
+            || (running.len() < WORKER_CHUNKS && starting.load(Ordering::SeqCst) == 0 && permits.as_ref().is_some_and(|(_, s)| s.available_permits() > 0));
+        if !room {
+            tokio::select! {
+                _ = running.join_next() => {}
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            }
+            continue;
+        }
         let claim = match post_json(&client, &format!("{admin}/_admin/work/claim"), &json!({ "worker": name })).await {
             Ok(r) if r.status() == reqwest::StatusCode::NO_CONTENT => None,
             Ok(r) if r.status().is_success() => r.bytes().await.ok().and_then(|b| serde_json::from_slice::<Json>(&b).ok()),
@@ -425,25 +446,59 @@ pub async fn run_worker(mgr: Arc<TileManager>, admin: String, name: String, bind
                 }
             }
         };
-        let r = render_chunk(&mgr, &client, &admin, &name, &c, &tasks, &stop).await;
-        match r {
-            Ok(Outcome::Done { tiles, errors, own_errors, metas, messages, secs }) => {
-                info!("worker: {job} chunk {chunk}: {metas} metatiles rendered, {tiles} tiles, {errors} errors in {secs:.1} s");
-                report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": tiles, "errors": errors, "own_errors": own_errors, "metatiles": metas, "messages": messages, "seconds": secs })).await;
+        // New job → new permits; chunks of the old one keep theirs (brief overlap at job change).
+        let sem = match &permits {
+            Some((j, s)) if *j == job => s.clone(),
+            _ => {
+                let s = Arc::new(Semaphore::new(c["concurrency"].as_u64().unwrap_or(4).clamp(1, 64) as usize));
+                permits = Some((job.clone(), s.clone()));
+                s
             }
-            Ok(Outcome::Lost) => info!("worker: {job} chunk {chunk}: lease lost (job stopped?), abandoned"),
-            Ok(Outcome::Stopping(r)) => {
-                info!("worker: {job} chunk {chunk}: handed back after {} metatiles", r.metas);
-                report(&client, &admin, "release", json!({ "worker": name, "job": job, "chunk": chunk, "resume": r.to_json() })).await;
-            }
-            Err(e) => {
-                warn!("worker: {job} chunk {chunk}: {e:#}");
-                report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": 0, "errors": 1, "messages": [format!("{e:#}")] })).await;
-            }
+        };
+        if !running.is_empty() {
+            info!("worker: {job} chunk {chunk}: leased next to {} draining chunk(s)", running.len());
         }
+        let guard = Starting::new(starting.clone());
+        let (mgr, client, admin, name, stop) = (mgr.clone(), client.clone(), admin.clone(), name.clone(), stop.clone());
+        running.spawn(async move {
+            let r = render_chunk(&mgr, &client, &admin, &name, &c, &tasks, &stop, sem, guard).await;
+            match r {
+                Ok(Outcome::Done { tiles, errors, own_errors, metas, messages, secs }) => {
+                    info!("worker: {job} chunk {chunk}: {metas} metatiles rendered, {tiles} tiles, {errors} errors in {secs:.1} s");
+                    report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": tiles, "errors": errors, "own_errors": own_errors, "metatiles": metas, "messages": messages, "seconds": secs })).await;
+                }
+                Ok(Outcome::Lost) => info!("worker: {job} chunk {chunk}: lease lost (job stopped?), abandoned"),
+                Ok(Outcome::Stopping(r)) => {
+                    info!("worker: {job} chunk {chunk}: handed back after {} metatiles", r.metas);
+                    report(&client, &admin, "release", json!({ "worker": name, "job": job, "chunk": chunk, "resume": r.to_json() })).await;
+                }
+                Err(e) => {
+                    warn!("worker: {job} chunk {chunk}: {e:#}");
+                    report(&client, &admin, "complete", json!({ "worker": name, "job": job, "chunk": chunk, "tiles": 0, "errors": 1, "messages": [format!("{e:#}")] })).await;
+                }
+            }
+        });
     }
+    // SIGTERM: every chunk stops starting metatiles, finishes its in-flight ones, hands back.
+    while running.join_next().await.is_some() {}
     info!("worker {name}: stopped");
     Ok(())
+}
+
+/// Counts a chunk as "still starting metatiles" until dropped (also on early error returns).
+struct Starting(Arc<AtomicUsize>);
+
+impl Starting {
+    fn new(n: Arc<AtomicUsize>) -> Starting {
+        n.fetch_add(1, Ordering::SeqCst);
+        Starting(n)
+    }
+}
+
+impl Drop for Starting {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// reqwest is built without its `json` feature.
@@ -508,6 +563,7 @@ impl Prefix {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn render_chunk(
     mgr: &Arc<TileManager>,
     client: &reqwest::Client,
@@ -516,6 +572,8 @@ async fn render_chunk(
     c: &Json,
     tasks: &[Arc<SeedTask>],
     stop: &AtomicBool,
+    sem: Arc<Semaphore>,
+    starting: Starting,
 ) -> Result<Outcome> {
     let t0 = Instant::now();
     let ti = c["task"].as_u64().ok_or_else(|| anyhow!("claim without task"))? as usize;
@@ -542,7 +600,6 @@ async fn render_chunk(
     let skip = base.metas as usize;
     let prefix = Arc::new(parking_lot::Mutex::new(Prefix::new(metas.len())));
     prefix.lock().finish_skipped(skip);
-    let conc = c["concurrency"].as_u64().unwrap_or(4).clamp(1, 64) as usize;
     let (done, tiles) = (Arc::new(AtomicU64::new(base.metas)), Arc::new(AtomicU64::new(base.tiles)));
     let lost = Arc::new(AtomicBool::new(false));
     // Heartbeats renew the lease and carry progress plus the resume point, so even a worker
@@ -564,7 +621,6 @@ async fn render_chunk(
             }
         })
     };
-    let sem = Arc::new(Semaphore::new(conc));
     let mut set: JoinSet<(usize, Result<usize>)> = JoinSet::new();
     let (mut errors, mut messages) = (0u64, vec![]);
     let mut on_result = |r: Result<(usize, Result<usize>), tokio::task::JoinError>| match r {
@@ -604,6 +660,7 @@ async fn render_chunk(
             on_result(r);
         }
     }
+    drop(starting); // all started: the worker may lease the next chunk into freed permits
     while let Some(r) = set.join_next().await {
         on_result(r);
     }
